@@ -179,10 +179,17 @@ product identity is known since 2026-11-23 (below).
    They are variables, not part of the manifest in the repository, so that side-load builds
    keep their own identity and can be installed next to the Store version.
 
-   The Store ID of the product is `9P0BCR7295GS`. Once the first submission is live, the
-   listing is at `https://apps.microsoft.com/detail/9P0BCR7295GS`, and
+   The Store ID of the product is `9P0BCR7295GS`. The listing is at
+   `https://apps.microsoft.com/detail/9P0BCR7295GS`, and
    `ms-windows-store://pdp/?productid=9P0BCR7295GS` opens it in the Store app. The website
-   still says "in preparation"; that line becomes this link when the app is published.
+   links to it from the first button of both home pages and from their download lists.
+
+   Submission 1 (version 1.0.0.0) was submitted on 2026-11-25, passed certification and was
+   published by hand on 2026-11-30; it was set to wait for "Publish now" after certification.
+   Its package is not the one on the GitHub release `v1.0.0`: it was packed with the
+   corrected script (see "Versioning") from the exe of the release run at `5216887`,
+   and the tag moved to `70d7552` afterwards, which adds the watcher fixes of #177. The
+   Store gets those with 1.0.1.
 4. Tag a release; upload `Meshkeep_<version>_x64_store.msix` from the release in the
    Packages step of the submission. Until step 3 is done, a tag fails in the identity gate
    and produces no release at all, the private installer included.

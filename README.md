@@ -10,10 +10,10 @@ Website: [meshkeep.app](https://meshkeep.app) · Download: [dev channel](https:/
 
 Phase 1 (the MVP) is complete and most of Phase 2 has landed. Every push to `main`
 publishes self-updating dev builds for Windows (x64) and macOS (Apple Silicon); neither is
-code-signed yet. The Microsoft Store build and its pipeline are ready, the first submission
-still needs the Partner Center identity values and screenshots
-([`docs/store/README.md`](docs/store/README.md)). Windows is the first-class platform:
-CI builds and tests the real app there.
+code-signed yet. Version 1.0.0 is in the
+[Microsoft Store](https://apps.microsoft.com/detail/9P0BCR7295GS) for Windows 10/11 (x64);
+the pipeline behind it is described in [`docs/store/README.md`](docs/store/README.md).
+Windows is the first-class platform: CI builds and tests the real app there.
 
 ## What works today
 
