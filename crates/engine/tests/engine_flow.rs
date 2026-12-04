@@ -2430,6 +2430,9 @@ fn a_project_read_in_part_keeps_what_the_index_knows_of_the_rest() {
     };
     let report = engine.scan_root(&root.id, |_| {}).unwrap();
     assert_eq!(rel_paths(&engine), vec!["Bundle", "Kit", "Wrap"], "{:?}", report.warnings);
+    // The report is about what the scan wrote: Kit with its two readable files and the two
+    // carried over. `Wrap/extra` was found and left out, and its file is not counted.
+    assert_eq!((report.projects, report.files), (1, 4), "{:?}", report.warnings);
     // Kit: what could be read is read again, what could not is as it was
     let kit = engine.get_project(&id("Kit")).unwrap();
     assert_eq!(files(&engine, "Kit"), vec!["base.stl", "models/a.stl", "models/b.stl", "new.stl"]);
@@ -2754,4 +2757,92 @@ fn move_projects_takes_a_destination_in_another_case_for_the_folder_it_is() {
     assert_eq!(before, vec!["Gridfinity/Bins", "Gridfinity/Loose"]);
     engine.scan_root(&root.id, |_| {}).unwrap();
     assert_eq!(rel_paths(&engine), before, "a scan finds them under the same ids");
+}
+
+/// LIB-4: `poll_due` passes over a root that is offline. The poll timer asks the folders of
+/// such roots again and tells the engine which ones answer; a root that is back is online and
+/// due, one over an empty folder where projects are known stays offline.
+#[test]
+fn a_polled_root_that_was_offline_is_polled_again_once_its_folder_answers() {
+    use meshkeep_engine::model::RootStatus;
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    let share = lib.path().join("share");
+    touch(&share.join("A/a.stl"), 10);
+    let mut engine = Engine::open(data.path()).unwrap();
+    let root = engine.add_root(&share, SyncMode::Poll).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    let later = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+    assert_eq!(engine.poll_due(later), vec![root.id.clone()]);
+    assert!(engine.offline_polled_roots().is_empty());
+
+    fs::remove_dir_all(&share).unwrap();
+    assert!(matches!(engine.poll_root(&root.id), Err(EngineError::RootOffline(_))));
+    assert!(engine.poll_due(later).is_empty(), "an offline root is not due");
+    let away: Vec<String> = engine.offline_polled_roots().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(away, vec![root.id.clone()]);
+    // still away
+    assert!(engine.recheck_offline_polled(&away).unwrap().is_empty());
+    assert_eq!(engine.root(&root.id).unwrap().status, RootStatus::Offline);
+    // the folder is there again, but empty where a project is known: not the library being back
+    fs::create_dir_all(&share).unwrap();
+    assert!(engine.recheck_offline_polled(&away).unwrap().is_empty());
+    assert_eq!(engine.root(&root.id).unwrap().status, RootStatus::Offline);
+    assert!(engine.list_projects(&ListQuery::default()).unwrap().iter().all(|p| p.offline));
+
+    // back with what it held
+    touch(&share.join("A/a.stl"), 10);
+    assert!(
+        engine.recheck_offline_polled(&["no-such-root".to_string()]).unwrap().is_empty(),
+        "only the roots that were asked about"
+    );
+    assert_eq!(engine.recheck_offline_polled(&away).unwrap(), away);
+    assert_eq!(engine.root(&root.id).unwrap().status, RootStatus::Online);
+    assert!(engine.list_projects(&ListQuery::default()).unwrap().iter().all(|p| !p.offline));
+    assert!(engine.offline_polled_roots().is_empty());
+    assert_eq!(engine.poll_due(later), vec![root.id.clone()], "due again");
+    assert_eq!(engine.poll_root(&root.id).unwrap().projects, 1);
+}
+
+/// A file the app itself has just taken out of a project is gone, also when the folder cannot
+/// be read right after: the project stays with what it had, but not with that file listed
+/// "as seen last".
+#[test]
+fn a_file_the_app_deleted_is_not_carried_over_when_the_folder_cannot_be_read_after() {
+    use std::sync::{Arc, Mutex};
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    touch(&lib.path().join("Kit/a.stl"), 10);
+    touch(&lib.path().join("Kit/b.stl"), 20);
+    let mut engine = Engine::open(data.path()).unwrap();
+    // the folder drops out of reach the moment the file has gone
+    let locked: Arc<Mutex<Option<Unlistable>>> = Arc::new(Mutex::new(None));
+    let slot = locked.clone();
+    engine.set_deleter(Arc::new(move |p: &Path| {
+        fs::remove_file(p)?;
+        *slot.lock().unwrap() = Unlistable::new(p.parent().unwrap());
+        Ok(())
+    }));
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    let id = format!("{}:Kit", root.id);
+
+    let kept = engine.delete_file(&id, "a.stl").unwrap();
+    if locked.lock().unwrap().is_none() {
+        return;
+    }
+    let kept = kept.expect("Kit is still a project");
+    let files: Vec<&str> = kept.files.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(files, vec!["b.stl"], "what could not be read is kept, the deleted file is not");
+    assert!(
+        kept.warnings.iter().any(|w| w.contains("1 file(s) could not be read")),
+        "{:?}",
+        kept.warnings
+    );
+
+    drop(locked.lock().unwrap().take());
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    let kit = engine.get_project(&id).unwrap();
+    assert_eq!(kit.files.len(), 1);
+    assert!(kit.warnings.is_empty(), "{:?}", kit.warnings);
 }

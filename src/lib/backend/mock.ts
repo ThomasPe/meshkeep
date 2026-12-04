@@ -204,6 +204,27 @@ export function createMockBackend(): Backend {
   const delay = (ms = 30) => new Promise((r) => setTimeout(r, ms));
   const find = (id: string) => { const p = projects.find((x) => x.id === id); if (!p) throw err('not_found', `project not found: ${id}`); return p; };
 
+  // Tests play what happens outside the window:
+  // window.__mockExternalEdit(id, patch): another program writes project.yaml (new values, a new
+  // stamp) and the watcher tells the window;
+  // window.__mockHoldOffline(rootId): a scan found the root's folder empty, kept its projects
+  // and set it offline, as the engine does for a mount point without its share.
+  const hooks = window as unknown as { __mockExternalEdit?: (id: string, patch: Partial<MockProject>) => void; __mockHoldOffline?: (rootId: string) => void };
+  hooks.__mockExternalEdit = (id, patch) => {
+    const p = find(id);
+    Object.assign(p, patch);
+    p.sidecar_stamp = { mtime_unix_nanos: String(Date.now() * 1e6 + 7), size: 777 };
+    listeners.proj.forEach((cb) => cb({ projectId: id }));
+  };
+  hooks.__mockHoldOffline = (rootId) => {
+    const r = roots.find((x) => x.id === rootId);
+    if (!r) return;
+    r.status = 'offline';
+    r.last_error = `folder is empty: ${r.path} (a share that is not connected?); rescan it if the projects are gone`;
+    for (const p of projects) if (p.root_id === rootId) p.offline = true;
+    listeners.lib.forEach((cb) => cb({ rootId, report: null, reason: 'watch' }));
+  };
+
   return {
     kind: 'mock',
     async appInfo() { return { version: '0.1.0-mock', dataDir: 'in-memory', testMode: false, e2eBuild: false, updater: true, store: false, channel: 'stable', os: 'browser', arch: 'n/a', webview: navigator.userAgent.split(') ').pop() ?? '', osVersion: 'Browser' }; },
@@ -226,7 +247,15 @@ export function createMockBackend(): Backend {
     async scanRoot(id) {
       const r = roots.find((x) => x.id === id);
       if (!r) throw err('not_found', id);
-      if (r.status === 'offline') throw err('root_offline', `root is offline: ${r.path}`);
+      // Like the engine: a root that is offline is read all the same, and only one whose folder
+      // is out of reach fails. One that is held offline over an empty folder (its projects
+      // kept) is scanned, which is the user saying that the projects are gone.
+      if (r.status === 'offline') {
+        if (!r.last_error?.startsWith('folder is empty')) throw err('root_offline', `root is offline: ${r.path}`);
+        for (let k = projects.length - 1; k >= 0; k--) if (projects[k]!.root_id === id) projects.splice(k, 1);
+        r.status = 'online';
+        r.last_error = null;
+      }
       const n = projects.filter((p) => p.root_id === id).length;
       for (let i = 1; i <= 5; i++) { await delay(60); listeners.scan.forEach((cb) => cb({ root_id: id, projects_found: Math.round((n * i) / 5) })); }
       r.last_scan_at = new Date().toISOString();

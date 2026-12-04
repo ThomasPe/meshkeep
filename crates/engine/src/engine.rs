@@ -1045,12 +1045,47 @@ impl Engine {
         // is so. The folder can be listed, but that is not the library being back; a rescan
         // by the user, or the folder holding something again, is.
         let index = &self.index;
-        self.roots
-            .refresh_status(|r| dir_is_empty(&r.path) && index.count(Some(&r.id)).map(|c| c.0 > 0).unwrap_or(false))?;
+        self.roots.refresh_status(|r| holds_offline(index, r))?;
         for r in self.roots.list().to_vec() {
             self.index.mark_root_offline(&r.id, r.status == RootStatus::Offline)?;
         }
         Ok(self.roots.list().to_vec())
+    }
+
+    /// The polled roots that are offline, with their folders. `poll_due` passes over an
+    /// offline root, and nothing else looks at it again while the window does not ask for
+    /// the roots: the poll timer asks these folders itself (without the engine, a share that
+    /// is away can take long to say so) and reports the ones that answer to
+    /// `recheck_offline_polled`.
+    pub fn offline_polled_roots(&self) -> Vec<(String, PathBuf)> {
+        self.roots
+            .list()
+            .iter()
+            .filter(|r| r.mode == SyncMode::Poll && r.status == RootStatus::Offline)
+            .map(|r| (r.id.clone(), r.path.clone()))
+            .collect()
+    }
+
+    /// Reads the status of the given roots again, as far as they are polled and offline, and
+    /// returns the ones that are online now; their projects lose the offline mark and the
+    /// next `poll_due` names them when their interval has passed. A root that is held offline
+    /// (an empty folder where projects are known) stays offline here as in `roots`.
+    pub fn recheck_offline_polled(&mut self, ids: &[String]) -> Result<Vec<String>> {
+        let asked = |r: &LibraryRoot| r.mode == SyncMode::Poll && r.status == RootStatus::Offline && ids.contains(&r.id);
+        let away: Vec<String> = self.roots.list().iter().filter(|r| asked(r)).map(|r| r.id.clone()).collect();
+        if away.is_empty() {
+            return Ok(Vec::new());
+        }
+        let index = &self.index;
+        self.roots.refresh_status_of(asked, |r| holds_offline(index, r))?;
+        let mut back = Vec::new();
+        for id in away {
+            if self.roots.get(&id).is_some_and(|r| r.status == RootStatus::Online) {
+                self.index.mark_root_offline(&id, false)?;
+                back.push(id);
+            }
+        }
+        Ok(back)
     }
 
     pub fn root(&self, id: &str) -> Result<LibraryRoot> {
@@ -1215,13 +1250,22 @@ impl Engine {
             .cloned()
             .collect();
         if !held.is_empty() {
-            outcome.projects.retain(|p| !held.iter().any(|h| lies_below(&p.rel_path, h)));
+            // what the walk counted for a project that is not written does not count
+            let mut left_out = 0;
+            outcome.projects.retain(|p| {
+                let below = held.iter().any(|h| lies_below(&p.rel_path, h));
+                if below {
+                    left_out += p.files.len() as u32;
+                }
+                !below
+            });
+            outcome.files = outcome.files.saturating_sub(left_out);
         }
         // A project that was found but read in part keeps what the index knows of the rest.
         if !outcome.unread.is_empty() || !outcome.sidecars_unread.is_empty() {
             let mut projects = std::mem::take(&mut outcome.projects);
             for p in &mut projects {
-                let carried = self.carry_over_unread(p, &outcome)?;
+                let carried = self.carry_over_unread(p, &outcome, &[])?;
                 outcome.files += carried;
             }
             outcome.projects = projects;
@@ -1289,7 +1333,11 @@ impl Engine {
     /// that could not be opened, are taken from the index row as it was. The row would
     /// otherwise be replaced by the part that was readable. Returns how many files were
     /// carried over.
-    fn carry_over_unread(&self, p: &mut Project, out: &scan::ScanOutcome) -> Result<u32> {
+    ///
+    /// `gone` names files (relative to the project) the app itself has just taken out of the
+    /// folder, by a delete or a move: those are not carried over even where the read could
+    /// not see them, since the app knows they are gone.
+    fn carry_over_unread(&self, p: &mut Project, out: &scan::ScanOutcome, gone: &[String]) -> Result<u32> {
         if out.read_in_full(&p.rel_path) {
             return Ok(0);
         }
@@ -1328,7 +1376,7 @@ impl Engine {
             let unread = out.left_unread_in(&p.rel_path, &format!("{prefix}{}", f.rel_path))
                 || (sidecar_unread && preview.as_deref() == Some(f.rel_path.as_str()));
             let entry = in_archive.as_deref().is_some_and(|a| f.rel_path.starts_with(a));
-            if !unread || entry || p.files.iter().any(|n| n.rel_path == f.rel_path) {
+            if !unread || entry || gone.contains(&f.rel_path) || p.files.iter().any(|n| n.rel_path == f.rel_path) {
                 continue;
             }
             p.total_bytes += f.size;
@@ -2285,12 +2333,18 @@ impl Engine {
 
     /// Re-reads one project directory and refreshes its index row.
     fn reindex_dir(&mut self, root_id: &str, dir: &Path) -> Result<Project> {
+        self.reindex_dir_after(root_id, dir, &[])
+    }
+
+    /// `reindex_dir` after the app took the files `gone` (relative to the project) out of the
+    /// folder: if the folder cannot be read just then, they are not listed "as seen last".
+    fn reindex_dir_after(&mut self, root_id: &str, dir: &Path, gone: &[String]) -> Result<Project> {
         let root = self.root(root_id)?;
         let ignore = IgnoreMatcher::new(&self.scan_opts.ignore)?;
         let mut out = scan::ScanOutcome::default();
         let mut fresh = scan::read_project(&root.id, &root.path, dir, &ignore, &mut out)?;
         fresh.favorite = self.collections.is_favorite(&fresh.id);
-        self.carry_over_unread(&mut fresh, &out)?;
+        self.carry_over_unread(&mut fresh, &out, gone)?;
         self.expand_packed(&mut fresh, dir);
         self.index.upsert_project(&fresh)?;
         fresh.sidecar_stamp = sidecar::read(dir).ok().flatten().map(|(_, s)| s);
@@ -2878,6 +2932,7 @@ impl Engine {
         std::fs::create_dir_all(&dest_dir).map_err(crate::error::io_err(&dest_dir))?;
         let src_dir = self.project_dir(&current)?;
         let mut report = MoveFilesReport::default();
+        let mut left: Vec<String> = Vec::new();
         for rel in rels {
             let outcome = (|| -> Result<String> {
                 if Path::new(rel)
@@ -2908,7 +2963,10 @@ impl Engine {
                 Ok(name)
             })();
             match outcome {
-                Ok(name) => report.moved.push(name),
+                Ok(name) => {
+                    report.moved.push(name);
+                    left.push(rel.clone());
+                }
                 Err(e) => report.failed.push(BatchFailure {
                     project_id: rel.clone(),
                     message: e.to_string(),
@@ -2926,7 +2984,7 @@ impl Engine {
         }
         let src_root = self.root(&current.root_id)?;
         if self.stays_project(&src_root.path, &src_dir, true)? {
-            report.source = Some(self.reindex_dir(&current.root_id, &src_dir)?);
+            report.source = Some(self.reindex_dir_after(&current.root_id, &src_dir, &left)?);
         } else {
             self.collections.forget(project_id)?;
             self.index.remove_project(project_id)?;
@@ -3010,7 +3068,7 @@ impl Engine {
         let dir = self.project_dir(&current)?;
         let root_path = self.root(&current.root_id)?.path;
         if self.stays_project(&root_path, &dir, true)? {
-            Ok(Some(self.reindex_dir(&current.root_id, &dir)?))
+            Ok(Some(self.reindex_dir_after(&current.root_id, &dir, &[rel.to_string()])?))
         } else {
             self.collections.forget(project_id)?;
             self.index.remove_project(project_id)?;
@@ -3439,6 +3497,12 @@ fn located_at(packed: Option<&str>, dir: &Path, rel: &str) -> Located {
         }
     }
     Located::Disk(dir.join(rel))
+}
+
+/// Whether an offline root whose folder can be listed stays offline all the same: the folder
+/// is empty and the index holds projects for it (a mount point without its share).
+fn holds_offline(index: &Index, r: &LibraryRoot) -> bool {
+    dir_is_empty(&r.path) && index.count(Some(&r.id)).map(|c| c.0 > 0).unwrap_or(false)
 }
 
 /// True for a folder without a single entry (and for one that cannot be listed).

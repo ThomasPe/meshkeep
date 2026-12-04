@@ -37,13 +37,23 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
   const sent = useRef<string | null>(null);
   const formRef = useRef(form);
   formRef.current = form;
+  // what the form was last filled from: tells a value the user typed from one the file gave
+  const based = useRef({ id: p.id, form: toForm(p) });
   useEffect(() => {
-    if (sent.current === null || JSON.stringify(formRef.current) === sent.current) { setForm(toForm(p)); sent.current = null; }
+    const next = toForm(p);
+    const from = based.current;
+    based.current = { id: p.id, form: next };
+    // the answer to the save of exactly this form state, or another project: the file's values
+    if (p.id !== from.id || (sent.current !== null && JSON.stringify(formRef.current) === sent.current)) { setForm(next); sent.current = null; }
+    // The file changed with no save under way (another program wrote it, a new preview picture
+    // was picked) while the form may hold edits auto-save has not sent yet: those stay, and
+    // the fields the user did not touch follow the file. A form without edits becomes `next`.
+    else if (sent.current === null) setForm((f) => merge(from.form, f, next));
     setFailed(null); // the file changed: what failed before may work now
   }, [p.id, p.sidecar_stamp?.mtime_unix_nanos, p.sidecar_stamp?.size]); // eslint-disable-line react-hooks/exhaustive-deps
   // "reload" after a conflict drops the local edits right away: if the refetch brings the same
   // stamp back, a still-dirty form would auto-save again and show the dialog in a loop
-  const reload = () => { setConflict(null); sent.current = null; setForm(toForm(p)); onReload(); };
+  const reload = () => { setConflict(null); sent.current = null; based.current = { id: p.id, form: toForm(p) }; setForm(toForm(p)); onReload(); };
 
   const set = <K extends keyof typeof form>(k: K, v: (typeof form)[K]) => setForm((f) => ({ ...f, [k]: v }));
   const dirty = JSON.stringify(form) !== JSON.stringify(toForm(p));
@@ -103,7 +113,7 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
         <div className="flex gap-1.5"><Input value={form.source_url} placeholder="https://…" onChange={(e) => set('source_url', e.target.value)} />{form.source_url && <Button asChild variant="outline" size="icon"><a href={form.source_url} target="_blank" rel="noreferrer"><ExternalLink /></a></Button>}</div>
       </Field>
       <Field label={t('inspector.tags')}><TagEditor tags={form.tags} onChange={(tags) => set('tags', tags)} className="py-1" /></Field>
-      <Field label={t('project.description')}><Textarea rows={4} value={form.description} onChange={(e) => set('description', e.target.value)} /></Field>
+      <Field label={t('project.description')}><Textarea rows={4} value={form.description} onChange={(e) => set('description', e.target.value)} data-testid="field-description" /></Field>
       <div className="grid grid-cols-2 gap-3">
         <Field label={t('project.material')}>
           <Select value={form.material} onValueChange={(v) => set('material', v)}>
@@ -113,7 +123,7 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
         </Field>
         <Field label={t('project.supportsRequired')}><div className="flex h-9 items-center"><Switch checked={form.supports} onCheckedChange={(v) => set('supports', v)} /></div></Field>
       </div>
-      <Field label={t('project.notes')}><Input value={form.notes} placeholder="0.2 mm, 15 % infill…" onChange={(e) => set('notes', e.target.value)} data-testid="field-notes" /></Field>
+      <Field label={t('project.notes')}><Input value={form.notes} placeholder={t('project.notesPlaceholder')} onChange={(e) => set('notes', e.target.value)} data-testid="field-notes" /></Field>
       <div className="flex items-center gap-3">
         <span className="inline-flex h-9 items-center gap-1.5 text-xs font-semibold text-muted-foreground" data-testid="autosave-status" data-state={status} aria-live="polite">
           {status === 'saving' ? <><Loader2 className="size-3.5 animate-spin" />{t('project.autosave.saving')}</> : status === 'pending' ? <><CloudUpload className="size-3.5" />{t('project.autosave.pending')}</> : status === 'retrying' ? <><CloudOff className="size-3.5 text-warning" />{t('project.autosave.retrying')}</> : status === 'failed' ? <><CloudOff className="size-3.5 text-warning" />{t('project.autosave.failed')}</> : status === 'saved' ? <><Check className="size-3.5 text-success" />{t('project.autosave.saved')}</> : <>{t('project.autosave.idle')}</>}
@@ -140,6 +150,16 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
 
 function toForm(p: Project) {
   return { title: p.title, creator: p.creator ?? '', license: p.license ?? NONE, source_url: p.source_url ?? '', description: p.description ?? '', tags: p.tags, material: p.material ?? NONE, supports: p.supports_required ?? false, notes: p.notes ?? '' };
+}
+
+/**
+ * The form after the file changed under it: every field the user changed since the form was
+ * filled from `base` keeps what the user entered, the others take the file's new value.
+ */
+function merge(base: ReturnType<typeof toForm>, form: ReturnType<typeof toForm>, next: ReturnType<typeof toForm>): ReturnType<typeof toForm> {
+  const out: Record<string, unknown> = { ...next };
+  for (const k of Object.keys(next) as Array<keyof typeof next>) if (JSON.stringify(form[k]) !== JSON.stringify(base[k])) out[k] = form[k];
+  return out as unknown as ReturnType<typeof toForm>;
 }
 
 /**

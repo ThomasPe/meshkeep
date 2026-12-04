@@ -192,6 +192,7 @@
     "any": "beliebig",
     "supportsRequired": "Stützen nötig",
     "notes": "Notizen",
+    "notesPlaceholder": "0,2 mm, 15 % Füllung…",
     "save": "In project.yaml speichern",
     "saved": "project.yaml gespeichert",
     "created": "project.yaml angelegt",

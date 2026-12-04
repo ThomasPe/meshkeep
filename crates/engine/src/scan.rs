@@ -98,11 +98,6 @@ impl ScanOutcome {
         self.unread.iter().any(|dir| is_at_or_below(rel_path, dir))
     }
 
-    /// Whether the scan could not tell if the folder `rel_path` is a project.
-    pub fn left_undecided(&self, rel_path: &str) -> bool {
-        self.undecided.iter().any(|dir| dir == rel_path)
-    }
-
     /// Whether the scan read all of the project at `rel_path`: its sidecar, and every folder
     /// and file at or below it. What could not be read above the project, or somewhere in
     /// the root, says nothing about a project that was found: its own read names what it

@@ -192,6 +192,7 @@
     "any": "any",
     "supportsRequired": "Supports required",
     "notes": "Notes",
+    "notesPlaceholder": "0.2 mm, 15 % infill…",
     "save": "Save to project.yaml",
     "saved": "project.yaml saved",
     "created": "project.yaml created",

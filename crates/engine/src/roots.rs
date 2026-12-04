@@ -110,16 +110,32 @@ impl RootsStore {
     /// set it offline still holds although the folder is there (it is empty where projects
     /// are known). Such a root stays offline; one that is online is never set offline by it.
     pub fn refresh_status(&mut self, hold_offline: impl Fn(&LibraryRoot) -> bool) -> Result<()> {
+        self.refresh_status_of(|_| true, hold_offline)
+    }
+
+    /// `refresh_status` for the roots `which` picks; the others keep their status unasked.
+    /// The file is written only when a status changed: the poll timer asks every half minute.
+    pub fn refresh_status_of(&mut self, which: impl Fn(&LibraryRoot) -> bool, hold_offline: impl Fn(&LibraryRoot) -> bool) -> Result<()> {
+        let mut changed = false;
         for r in &mut self.roots {
+            if !which(r) {
+                continue;
+            }
             let listable = fs::read_dir(&r.path).is_ok();
             let held = listable && r.status == RootStatus::Offline && hold_offline(r);
-            r.status = if listable && !held {
+            let status = if listable && !held {
                 RootStatus::Online
             } else {
                 RootStatus::Offline
             };
+            changed |= r.status != status;
+            r.status = status;
         }
-        self.save()
+        if changed {
+            self.save()
+        } else {
+            Ok(())
+        }
     }
 
     fn save(&self) -> Result<()> {

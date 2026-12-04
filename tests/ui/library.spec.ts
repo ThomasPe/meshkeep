@@ -1156,6 +1156,18 @@ test('sidebar context menu: an offline root can be rescanned, which is how it co
   await expect(page.getByText('This library folder is offline right now.')).toBeVisible();
 });
 
+test('sidebar context menu: a root held offline over an empty folder comes back through Rescan', async ({ page }) => {
+  await page.evaluate(() => (window as unknown as { __mockHoldOffline: (rootId: string) => void }).__mockHoldOffline('r1'));
+  const root = page.locator('[data-testid="root-row"][data-key="r1"]');
+  await expect(root.getByTestId('root-mode-dot')).toHaveAttribute('data-mode', 'offline');
+  await root.click({ button: 'right' });
+  await page.getByTestId('root-menu').getByTestId('menu-rescan').click();
+  // the rescan is the user saying that the projects are gone: the root is online and empty
+  await expect(root.getByTestId('root-mode-dot')).toHaveAttribute('data-mode', 'watch');
+  await root.getByTestId('filter-root').click();
+  await expect(page.getByTestId('project-card')).toHaveCount(0);
+});
+
 test('sidebar context menus: root rescans or reveals, folders reveal in the file manager', async ({ page }) => {
   await page.getByTestId('root-row').first().click({ button: 'right' });
   await expect(page.getByTestId('root-menu')).toBeVisible();
@@ -1964,6 +1976,28 @@ test('metadata form: a save carries the edited field only; notes and an unset su
   await page.getByTestId('project-card').filter({ hasText: 'Planetary Gearbox 5:1' }).click();
   await expect(page.getByTestId('inspector')).toContainText('Planetary Gearbox 5:1');
   await expect(page.getByTestId('inspector')).not.toContainText(/supports/i);
+});
+
+test('metadata form: edits not yet saved survive a change of project.yaml on disk', async ({ page }) => {
+  const id = 'r1:Projects/Mechanical/Planetary Gearbox';
+  const updates = () => page.evaluate(() => ((window as unknown as { __mockUpdates?: Array<{ update: Record<string, unknown> }> }).__mockUpdates ?? []).map((u) => Object.keys(u.update).sort()));
+  await page.getByTestId('project-card').filter({ hasText: 'Planetary Gearbox' }).dblclick();
+  await expect(page.getByTestId('project-page')).toBeVisible();
+  await page.getByTestId('field-creator').fill('Typed Creator');
+  // another program writes the file before auto-save has sent the edit
+  await page.evaluate((pid) => (window as unknown as { __mockExternalEdit: (id: string, patch: Record<string, unknown>) => void }).__mockExternalEdit(pid, { title: 'Renamed outside', description: 'Written by another program' }), id);
+  // the fields the user did not touch follow the file, the one being edited keeps the edit
+  await expect(page.getByTestId('field-title')).toHaveValue('Renamed outside');
+  await expect(page.getByTestId('field-description')).toHaveValue('Written by another program');
+  await expect(page.getByTestId('field-creator')).toHaveValue('Typed Creator');
+  // and the edit is saved: its field only, against the new state of the file, without a conflict
+  await expect(page.getByTestId('autosave-status')).toHaveAttribute('data-state', 'saved', { timeout: 5000 });
+  expect(await updates()).toEqual([['creator', 'expected_stamp', 'force']]);
+  await expect(page.getByTestId('conflict-dialog')).toHaveCount(0);
+  await expect(page.getByTestId('project-title')).toHaveText('Renamed outside');
+  await expect(page.getByTestId('field-creator')).toHaveValue('Typed Creator');
+  // the notes field explains itself in the language of the window
+  await expect(page.getByTestId('field-notes')).toHaveAttribute('placeholder', /infill/);
 });
 
 test('metadata form: a save that fails is tried again twice, then waits for the user', async ({ page }) => {
