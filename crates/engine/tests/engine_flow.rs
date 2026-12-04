@@ -1971,6 +1971,10 @@ fn a_root_that_is_gone_or_empty_keeps_its_projects() {
     assert!(listed(&engine).iter().all(|p| p.offline));
     let problem = status(&mut engine).last_error.unwrap_or_default();
     assert!(problem.contains("folder is empty"), "{problem}");
+    // The roots read the window does after every scan finds a folder it can list. That is
+    // not the library being back: the root stays offline, and so do its projects.
+    assert_eq!(status(&mut engine).status, RootStatus::Offline);
+    assert!(listed(&engine).iter().all(|p| p.offline));
 
     // the user's own rescan is the confirmation that the projects are gone
     assert_eq!(engine.scan_root(&root.id, |_| {}).unwrap().projects, 0);
@@ -2025,8 +2029,11 @@ fn an_entry_gone_from_a_packed_archive_is_dropped_by_the_next_scan() {
 // ---- codebase review 2026-11-20, data loss and crashes (#114 to #121) ---------------------
 
 /// Takes away the right to list a folder until it is dropped: what a share that dropped or
-/// a folder of another account looks like to a scan. `None` where that does not bind the
-/// account the tests run as (root); such a run has nothing to check.
+/// a folder of another account looks like to a scan.
+///
+/// Where that does not bind the account the tests run as (root in a container), the tests
+/// that need it have nothing to check. They fail then instead of passing without a look,
+/// unless `MESHKEEP_SKIP_PERMISSION_TESTS` is set: a run that says so gets `None`.
 struct Unlistable(std::path::PathBuf);
 
 impl Unlistable {
@@ -2034,6 +2041,12 @@ impl Unlistable {
         let guard = Unlistable(dir.to_path_buf());
         guard.set(true);
         if fs::read_dir(dir).is_ok() {
+            assert!(
+                std::env::var_os("MESHKEEP_SKIP_PERMISSION_TESTS").is_some(),
+                "{} can still be listed after its permissions were taken away, so this test cannot check anything; \
+                 set MESHKEEP_SKIP_PERMISSION_TESTS=1 to skip it where permissions do not bind the account (root)",
+                dir.display()
+            );
             eprintln!("skipped: {} can still be listed by this account", dir.display());
             return None;
         }
@@ -2646,4 +2659,99 @@ fn a_row_below_a_project_the_scan_found_is_not_kept() {
     assert_eq!(rel_paths(&engine), vec!["Other/Deep", "Sets"]);
     let sets = engine.get_project(&format!("{}:Sets", root.id)).unwrap();
     assert_eq!(sets.files.len(), 3, "{:?}", sets.files);
+}
+
+/// Rule 3: a project whose boundary cannot be told after a file left it is still the project
+/// the index has. Deleting or moving its last readable model must not drop it together with
+/// its favorite because `files/` could not be listed just then.
+#[test]
+fn a_project_whose_boundary_cannot_be_told_stays_after_a_file_left_it() {
+    use meshkeep_engine::MoveFilesDest;
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    for kit in ["KitA", "KitB"] {
+        touch(&lib.path().join(kit).join("base.stl"), 10);
+        touch(&lib.path().join(kit).join("files/part.stl"), 20);
+    }
+    touch(&lib.path().join("Other/o.stl"), 10);
+    let mut engine = Engine::open(data.path()).unwrap();
+    plain_deleter(&mut engine);
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    let id = |rel: &str| format!("{}:{rel}", root.id);
+    engine.set_favorite(&id("KitA"), true).unwrap();
+    engine.set_favorite(&id("KitB"), true).unwrap();
+
+    let Some(a) = Unlistable::new(&lib.path().join("KitA/files")) else {
+        return;
+    };
+    let Some(b) = Unlistable::new(&lib.path().join("KitB/files")) else {
+        return;
+    };
+    // delete_file: the model next to `files/` goes, what `files/` holds is as it was seen last
+    let kept = engine.delete_file(&id("KitA"), "base.stl").unwrap();
+    let kept = kept.expect("KitA is still a project");
+    let files: Vec<&str> = kept.files.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(files, vec!["files/part.stl"]);
+    assert!(!lib.path().join("KitA/base.stl").exists());
+    // move_files: the same for the project the file was taken from
+    let dest = MoveFilesDest {
+        root_id: root.id.clone(),
+        rel: "Other".to_string(),
+    };
+    let report = engine.move_files(&id("KitB"), &["base.stl".to_string()], &dest).unwrap();
+    assert_eq!(report.moved, vec!["base.stl"], "{:?}", report.failed);
+    let source = report.source.expect("KitB is still a project");
+    assert_eq!(source.files.len(), 1, "{:?}", source.files);
+    assert!(lib.path().join("Other/base.stl").is_file());
+
+    assert_eq!(rel_paths(&engine), vec!["KitA", "KitB", "Other"]);
+    for kit in ["KitA", "KitB"] {
+        assert!(engine.get_project(&id(kit)).unwrap().favorite, "{kit} keeps its favorite");
+    }
+
+    // readable again: both are the bundles their `files/` makes them
+    drop(a);
+    drop(b);
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(rel_paths(&engine), vec!["KitA", "KitB", "Other"]);
+    assert!(engine.get_project(&id("KitA")).unwrap().warnings.is_empty());
+}
+
+/// #121: where upper and lower case are one name to the file system, a destination spelled
+/// in another case is the folder that is there. `move_projects` has to know that before it
+/// decides the destination is no project.
+#[test]
+fn move_projects_takes_a_destination_in_another_case_for_the_folder_it_is() {
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    touch(&lib.path().join("Gridfinity/Bins/bin.stl"), 10);
+    touch(&lib.path().join("Loose/x.stl"), 10);
+    let mut engine = Engine::open(data.path()).unwrap();
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    let id = |rel: &str| format!("{}:{rel}", root.id);
+    if !lib.path().join("gridfinity").is_dir() {
+        return; // a file system that tells the two apart: `gridfinity` is a new folder there
+    }
+
+    let inside = engine.move_projects(&[id("Loose")], &root.id, "gridfinity/bins");
+    assert!(
+        matches!(&inside, Err(EngineError::NotAllowed(m)) if m.contains("cannot contain other projects")),
+        "{:?}",
+        inside.map(|r| r.failed)
+    );
+    assert!(lib.path().join("Loose/x.stl").is_file());
+
+    let report = engine.move_projects(&[id("Loose")], &root.id, "gridfinity").unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.moved[0].rel_path, "Gridfinity/Loose", "spelled as the folder is");
+    // the same place in yet another spelling: nothing to move
+    let again = engine.move_projects(&[id("Gridfinity/Loose")], &root.id, "GRIDFINITY").unwrap();
+    assert_eq!(again.moved[0].rel_path, "Gridfinity/Loose");
+
+    let before = rel_paths(&engine);
+    assert_eq!(before, vec!["Gridfinity/Bins", "Gridfinity/Loose"]);
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(rel_paths(&engine), before, "a scan finds them under the same ids");
 }

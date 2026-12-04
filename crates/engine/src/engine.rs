@@ -1040,7 +1040,13 @@ impl Engine {
     // ---- roots -------------------------------------------------------------------------
 
     pub fn roots(&mut self) -> Result<Vec<LibraryRoot>> {
-        self.roots.refresh_status()?;
+        // A root that was set offline because its folder turned up empty while the index
+        // holds projects for it (a mount point without its share) stays offline while that
+        // is so. The folder can be listed, but that is not the library being back; a rescan
+        // by the user, or the folder holding something again, is.
+        let index = &self.index;
+        self.roots
+            .refresh_status(|r| dir_is_empty(&r.path) && index.count(Some(&r.id)).map(|c| c.0 > 0).unwrap_or(false))?;
         for r in self.roots.list().to_vec() {
             self.index.mark_root_offline(&r.id, r.status == RootStatus::Offline)?;
         }
@@ -2264,6 +2270,19 @@ impl Engine {
         Ok(report)
     }
 
+    /// Whether `dir` is a project after files left it or arrived in it. Where the boundary
+    /// rule cannot tell (the folder or a `files/` in it could not be listed), what the index
+    /// holds there stays: "could not be read" is not "gone" (rule 3), and taking it for that
+    /// here would drop the project together with its favorite and collection entries.
+    fn stays_project(&self, root_path: &Path, dir: &Path, indexed: bool) -> Result<bool> {
+        let ignore = IgnoreMatcher::new(&self.scan_opts.ignore)?;
+        Ok(match scan::project_boundary(dir, &ignore, root_path, &self.scan_opts) {
+            Ok(scan::Boundary::Project) => true,
+            Ok(scan::Boundary::NotProject) => false,
+            Ok(scan::Boundary::Undecided) | Err(_) => indexed,
+        })
+    }
+
     /// Re-reads one project directory and refreshes its index row.
     fn reindex_dir(&mut self, root_id: &str, dir: &Path) -> Result<Project> {
         let root = self.root(root_id)?;
@@ -2644,13 +2663,16 @@ impl Engine {
     pub fn move_projects(&mut self, project_ids: &[String], dest_root: &str, dest_rel: &str) -> Result<MoveReport> {
         let root = self.root(dest_root)?;
         let dest_rel = dest_rel.trim_matches('/').to_string();
-        let rel_path = Path::new(&dest_rel);
-        if rel_path.components().any(|c| !matches!(c, Component::Normal(_))) {
+        if Path::new(&dest_rel).components().any(|c| !matches!(c, Component::Normal(_))) {
             return Err(EngineError::NotAllowed(format!("path escapes the root: {dest_rel}")));
         }
         for seg in dest_rel.split('/').filter(|s| !s.is_empty()) {
             validate_dir_name(seg)?;
         }
+        // As in `move_files`: the checks below compare with the index, which spells paths as
+        // the disk does. `gridfinity/bins` is the project `Gridfinity/Bins` where case does
+        // not tell names apart, and a project moved "next to it" would land inside it.
+        let dest_rel = on_disk_rel(&root.path, &dest_rel);
         if reserved_rel(&dest_rel) {
             return Err(EngineError::NotAllowed(format!("{dest_rel} is reserved")));
         }
@@ -2675,7 +2697,7 @@ impl Engine {
         let dest_dir = if dest_rel.is_empty() {
             root.path.clone()
         } else {
-            root.path.join(rel_path)
+            root.path.join(&dest_rel)
         };
         std::fs::create_dir_all(&dest_dir).map_err(crate::error::io_err(&dest_dir))?;
 
@@ -2898,12 +2920,12 @@ impl Engine {
             report.source = Some(current);
             return Ok(report);
         }
-        let ignore = IgnoreMatcher::new(&self.scan_opts.ignore)?;
-        if scan::is_project_dir(&dest_dir, &ignore, &root.path, &self.scan_opts) {
+        let dest_indexed = self.index.project(&Project::make_id(&dest.root_id, &dest_rel))?.is_some();
+        if self.stays_project(&root.path, &dest_dir, dest_indexed)? {
             report.dest = Some(self.reindex_dir(&dest.root_id, &dest_dir)?);
         }
         let src_root = self.root(&current.root_id)?;
-        if scan::is_project_dir(&src_dir, &ignore, &src_root.path, &self.scan_opts) {
+        if self.stays_project(&src_root.path, &src_dir, true)? {
             report.source = Some(self.reindex_dir(&current.root_id, &src_dir)?);
         } else {
             self.collections.forget(project_id)?;
@@ -2986,12 +3008,8 @@ impl Engine {
             source: e,
         })?;
         let dir = self.project_dir(&current)?;
-        let still_project = {
-            let ignore = IgnoreMatcher::new(&self.scan_opts.ignore)?;
-            let root = self.root(&current.root_id)?;
-            scan::is_project_dir(&dir, &ignore, &root.path, &self.scan_opts)
-        };
-        if still_project {
+        let root_path = self.root(&current.root_id)?.path;
+        if self.stays_project(&root_path, &dir, true)? {
             Ok(Some(self.reindex_dir(&current.root_id, &dir)?))
         } else {
             self.collections.forget(project_id)?;

@@ -25,12 +25,17 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
   const [form, setForm] = useState(() => toForm(p));
   const [conflict, setConflict] = useState<UpdateMetadata | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
+  // The form snapshot of a save that failed for another reason than a conflict (a project.yaml
+  // that does not parse, a file another program holds). The same state is not sent again by
+  // itself: auto-save would try every second and show the same error each time.
+  const [failed, setFailed] = useState<string | null>(null);
   // the form snapshot of the save in flight: edits made meanwhile survive the refetch
   const sent = useRef<string | null>(null);
   const formRef = useRef(form);
   formRef.current = form;
   useEffect(() => {
     if (sent.current === null || JSON.stringify(formRef.current) === sent.current) { setForm(toForm(p)); sent.current = null; }
+    setFailed(null); // the file changed: what failed before may work now
   }, [p.id, p.sidecar_stamp?.mtime_unix_nanos, p.sidecar_stamp?.size]); // eslint-disable-line react-hooks/exhaustive-deps
   // "reload" after a conflict drops the local edits right away: if the refetch brings the same
   // stamp back, a still-dirty form would auto-save again and show the dialog in a loop
@@ -44,24 +49,26 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
     const upd: UpdateMetadata = { ...changes(toForm(p), form), expected_stamp: p.sidecar_stamp ?? null, force };
     sent.current = snapshot;
     update.mutate({ id: p.id, update: upd }, {
-      onSuccess: () => { setConflict(null); setSavedAt(Date.now()); },
-      onError: (e) => { sent.current = null; if (isAppError(e) && e.code === 'sidecar_conflict') setConflict(upd); else reportError(e); },
+      onSuccess: () => { setConflict(null); setFailed(null); setSavedAt(Date.now()); },
+      onError: (e) => { sent.current = null; if (isAppError(e) && e.code === 'sidecar_conflict') setConflict(upd); else { setFailed(snapshot); reportError(e); } },
     });
   };
 
   // Auto-save (META-2): a second after the last edit, or at once when focus leaves the form.
-  // Nothing is written while a save runs or a conflict waits for the user's decision.
+  // Nothing is written while a save runs or a conflict waits for the user's decision, and a
+  // state whose save failed waits for the next edit (Enter in the form still tries it again).
   const saveRef = useRef(save);
   saveRef.current = save;
   const blocked = update.isPending || !!conflict || p.offline;
+  const auto = dirty && !blocked && JSON.stringify(form) !== failed;
   useEffect(() => {
-    if (!dirty || blocked) return;
+    if (!auto) return;
     const timer = setTimeout(() => saveRef.current(), 1000);
     return () => clearTimeout(timer);
-  }, [form, dirty, blocked]);
+  }, [form, auto]);
   const onBlur = (e: React.FocusEvent<HTMLFormElement>) => {
     if (e.relatedTarget && e.currentTarget.contains(e.relatedTarget as Node)) return;
-    if (dirty && !blocked) saveRef.current();
+    if (auto) saveRef.current();
   };
   const status = update.isPending ? 'saving' : dirty ? 'pending' : savedAt ? 'saved' : 'idle';
 

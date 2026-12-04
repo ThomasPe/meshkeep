@@ -182,7 +182,7 @@ struct DirShape {
 
 /// What the boundary rule says about a directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Boundary {
+pub enum Boundary {
     Project,
     NotProject,
     /// Not a project by what could be read, but a container-named child could not be listed
@@ -251,7 +251,16 @@ fn dir_is_project(dir: &Path, ignore: &IgnoreMatcher, root: &Path, opts: &ScanOp
     Ok(Boundary::NotProject)
 }
 
-/// Whether `dir` still qualifies as a project under the boundary rule.
+/// What the boundary rule says about `dir`, for a caller that must not take "could not be
+/// told" for "no": an error is a listing that failed, `Undecided` a child that could not be
+/// listed. Neither says the project is gone (rule 3).
+pub fn project_boundary(dir: &Path, ignore: &IgnoreMatcher, root: &Path, opts: &ScanOptions) -> std::io::Result<Boundary> {
+    dir_is_project(dir, ignore, root, opts)
+}
+
+/// Whether `dir` qualifies as a project under the boundary rule, as far as it can be read:
+/// "could not be told" counts as no. For a folder that has to be a project for certain (the
+/// result of an import); a project the index holds is asked through `project_boundary`.
 pub fn is_project_dir(dir: &Path, ignore: &IgnoreMatcher, root: &Path, opts: &ScanOptions) -> bool {
     matches!(dir_is_project(dir, ignore, root, opts), Ok(Boundary::Project))
 }

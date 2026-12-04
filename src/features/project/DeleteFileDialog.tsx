@@ -23,7 +23,7 @@ export function DeleteFileDialog({ name, body, pending, onConfirm, onCancel }: P
       <DialogContent data-testid="delete-file-dialog">
         <DialogHeader><DialogTitle>{t('actions.deleteFileTitle', { name: name ?? '' })}</DialogTitle><DialogDescription>{body}</DialogDescription></DialogHeader>
         <DialogFooter>
-          <Button variant="outline" onClick={onCancel}>{t('common.cancel')}</Button>
+          <Button variant="outline" onClick={onCancel} data-testid="delete-file-cancel">{t('common.cancel')}</Button>
           <Button variant="destructive" disabled={pending} onClick={onConfirm} data-testid="delete-file-confirm">{t('actions.moveToTrash')}</Button>
         </DialogFooter>
       </DialogContent>

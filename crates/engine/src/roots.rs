@@ -105,9 +105,15 @@ impl RootsStore {
     /// Reachable means it can be listed: a folder that exists but refuses the listing (no
     /// permission, a share that lost its session) is what a scan reports as offline, and
     /// this check must not call it online again a moment later (#115).
-    pub fn refresh_status(&mut self) -> Result<()> {
+    ///
+    /// `hold_offline` is asked about a root that is offline and can be listed: whether what
+    /// set it offline still holds although the folder is there (it is empty where projects
+    /// are known). Such a root stays offline; one that is online is never set offline by it.
+    pub fn refresh_status(&mut self, hold_offline: impl Fn(&LibraryRoot) -> bool) -> Result<()> {
         for r in &mut self.roots {
-            r.status = if fs::read_dir(&r.path).is_ok() {
+            let listable = fs::read_dir(&r.path).is_ok();
+            let held = listable && r.status == RootStatus::Offline && hold_offline(r);
+            r.status = if listable && !held {
                 RootStatus::Online
             } else {
                 RootStatus::Offline

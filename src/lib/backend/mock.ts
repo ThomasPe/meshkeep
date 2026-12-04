@@ -456,6 +456,8 @@ export function createMockBackend(): Backend {
       // tests read what a save carried: window.__mockUpdates
       const w = window as unknown as { __mockUpdates?: Array<{ id: string; update: UpdateMetadata }> };
       (w.__mockUpdates ??= []).push({ id: projectId, update: { ...u } });
+      // tests make a save fail (a project.yaml that does not parse): window.__mockFailUpdate = true
+      if ((window as unknown as { __mockFailUpdate?: boolean }).__mockFailUpdate) throw err('sidecar_invalid', 'project.yaml could not be parsed');
       // tests simulate an external editor: window.__mockTouchSidecar(id) bumps the stamp silently
       const touched = (window as unknown as { __mockTouched?: Set<string> }).__mockTouched;
       if (touched?.delete(projectId)) p.sidecar_stamp = { mtime_unix_nanos: String(Date.now() * 1e6 + 1), size: 999 };
