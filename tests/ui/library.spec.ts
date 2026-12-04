@@ -1143,6 +1143,19 @@ test('cut-off names show the full text on hover; inbox and folders are siblings'
   await expect(page.getByTestId('truncated-tooltip')).toHaveCount(0);
 });
 
+test('sidebar context menu: an offline root can be rescanned, which is how it comes back', async ({ page }) => {
+  const offline = page.locator('[data-testid="root-row"][data-key="r2"]');
+  await expect(offline.getByTestId('root-mode-dot')).toHaveAttribute('data-mode', 'offline');
+  await offline.click({ button: 'right' });
+  const menu = page.getByTestId('root-menu');
+  await expect(menu).toBeVisible();
+  // the folder cannot be shown while the root is away, but the user may ask whether it is back
+  await expect(menu.getByTestId('menu-reveal-folder')).toHaveAttribute('aria-disabled', 'true');
+  await expect(menu.getByTestId('menu-rescan')).not.toHaveAttribute('aria-disabled', 'true');
+  await menu.getByTestId('menu-rescan').click();
+  await expect(page.getByText('This library folder is offline right now.')).toBeVisible();
+});
+
 test('sidebar context menus: root rescans or reveals, folders reveal in the file manager', async ({ page }) => {
   await page.getByTestId('root-row').first().click({ button: 'right' });
   await expect(page.getByTestId('root-menu')).toBeVisible();
@@ -1953,28 +1966,37 @@ test('metadata form: a save carries the edited field only; notes and an unset su
   await expect(page.getByTestId('inspector')).not.toContainText(/supports/i);
 });
 
-test('metadata form: a save that fails is not sent again until the form changes', async ({ page }) => {
+test('metadata form: a save that fails is tried again twice, then waits for the user', async ({ page }) => {
   const sends = () => page.evaluate(() => ((window as unknown as { __mockUpdates?: unknown[] }).__mockUpdates ?? []).length);
   const failing = (on: boolean) => page.evaluate((v) => { (window as unknown as { __mockFailUpdate?: boolean }).__mockFailUpdate = v; }, on);
+  const status = page.getByTestId('autosave-status');
   await page.getByTestId('project-card').filter({ hasText: 'Planetary Gearbox' }).dblclick();
   await expect(page.getByTestId('project-page')).toBeVisible();
   await failing(true);
   await page.getByTestId('field-title').fill('Gearbox A');
   await expect.poll(sends, { timeout: 5000 }).toBe(1);
-  // auto-save tried once; the same state is not tried again a second later, and again, and again
-  await page.waitForTimeout(2500);
-  expect(await sends()).toBe(1);
-  await expect(page.getByTestId('autosave-status')).toHaveAttribute('data-state', 'pending');
-  // an edit is a new state and gets its own try
+  // the form says that the change is not saved, not that it is about to be
+  await expect(status).toHaveAttribute('data-state', 'retrying');
+  await expect(status).toContainText('Not saved');
+  // two more tries, further apart, then it rests: no try every second
+  await expect.poll(sends, { timeout: 12000 }).toBe(3);
+  await expect(status).toHaveAttribute('data-state', 'failed');
+  await page.waitForTimeout(4500);
+  expect(await sends()).toBe(3);
+  await expect(status).toHaveAttribute('data-state', 'failed');
+  // "retry" is the user asking; it fails again and stays where it was
+  await page.getByTestId('autosave-retry').click();
+  await expect.poll(sends, { timeout: 5000 }).toBe(4);
+  await expect(status).toHaveAttribute('data-state', 'failed');
+  // an edit is a new state: tried, and tried again by itself once the file can be written
   await page.getByTestId('field-title').fill('Gearbox B');
-  await expect.poll(sends, { timeout: 5000 }).toBe(2);
-  await page.waitForTimeout(1500);
-  expect(await sends()).toBe(2);
-  // once the file can be written, the next edit is saved
+  await expect.poll(sends, { timeout: 5000 }).toBe(5);
+  await expect(status).toHaveAttribute('data-state', 'retrying');
   await failing(false);
-  await page.getByTestId('field-title').fill('Gearbox C');
-  await expect(page.getByTestId('autosave-status')).toHaveAttribute('data-state', 'saved', { timeout: 5000 });
-  await expect(page.getByTestId('project-title')).toHaveText('Gearbox C');
+  await expect(status).toHaveAttribute('data-state', 'saved', { timeout: 8000 });
+  expect(await sends()).toBe(6);
+  await expect(page.getByTestId('project-title')).toHaveText('Gearbox B');
+  await expect(page.getByTestId('autosave-retry')).toHaveCount(0);
 });
 
 test('inbox: the trash icon asks before a file leaves the inbox (#120)', async ({ page }) => {

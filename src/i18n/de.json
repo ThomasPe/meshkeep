@@ -227,6 +227,8 @@
       "idle": "Wird automatisch gespeichert",
       "pending": "Wird gleich gespeichert…",
       "saving": "Speichert…",
+      "retrying": "Nicht gespeichert. Neuer Versuch…",
+      "failed": "Nicht gespeichert. Versuche es erneut oder bearbeite weiter.",
       "saved": "Alle Änderungen gespeichert"
     },
     "previewMenu": "Vorschau: neu erzeugen oder automatisch wählen",

@@ -1,4 +1,4 @@
-import { Check, CloudUpload, ExternalLink, Info, Loader2 } from 'lucide-react';
+import { Check, CloudOff, CloudUpload, ExternalLink, Info, Loader2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Badge } from '@/components/ui/badge';
@@ -18,6 +18,8 @@ import { isAppError, type Project, type UpdateMetadata } from '@/lib/types';
 const LICENSES = ['CC-BY-4.0', 'CC-BY-SA-4.0', 'CC-BY-NC-4.0', 'CC-BY-NC-SA-4.0', 'CC0-1.0', 'MIT', 'GPL-3.0', 'Personal use'];
 const MATERIALS = ['PLA', 'PLA Silk', 'PETG', 'ABS', 'ASA', 'TPU', 'Resin'];
 const NONE = '__none__';
+/** After a save failed: how long the form waits before it sends the same state again, once per entry. */
+const RETRY_AFTER_MS = [2000, 4000];
 
 export function MetadataForm({ project: p, onReload }: { project: Project; onReload: () => void }) {
   const { t } = useTranslation();
@@ -26,9 +28,11 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
   const [conflict, setConflict] = useState<UpdateMetadata | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   // The form snapshot of a save that failed for another reason than a conflict (a project.yaml
-  // that does not parse, a file another program holds). The same state is not sent again by
-  // itself: auto-save would try every second and show the same error each time.
-  const [failed, setFailed] = useState<string | null>(null);
+  // that does not parse, a file another program holds), and how often it was tried. The same
+  // state is tried again a few times, further apart each time (`RETRY_AFTER_MS`): a file that
+  // was held for a moment is written then. After that it rests until the user edits or asks,
+  // instead of a try and an error every second.
+  const [failed, setFailed] = useState<{ snapshot: string; tries: number } | null>(null);
   // the form snapshot of the save in flight: edits made meanwhile survive the refetch
   const sent = useRef<string | null>(null);
   const formRef = useRef(form);
@@ -44,33 +48,42 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
   const set = <K extends keyof typeof form>(k: K, v: (typeof form)[K]) => setForm((f) => ({ ...f, [k]: v }));
   const dirty = JSON.stringify(form) !== JSON.stringify(toForm(p));
 
-  const save = (force = false) => {
+  // `asked`: the user pressed "retry", so the error is shown even if it was shown before
+  const save = (force = false, asked = false) => {
     const snapshot = JSON.stringify(form);
     const upd: UpdateMetadata = { ...changes(toForm(p), form), expected_stamp: p.sidecar_stamp ?? null, force };
+    const triedBefore = failed?.snapshot === snapshot ? failed.tries : 0;
     sent.current = snapshot;
     update.mutate({ id: p.id, update: upd }, {
       onSuccess: () => { setConflict(null); setFailed(null); setSavedAt(Date.now()); },
-      onError: (e) => { sent.current = null; if (isAppError(e) && e.code === 'sidecar_conflict') setConflict(upd); else { setFailed(snapshot); reportError(e); } },
+      onError: (e) => {
+        sent.current = null;
+        if (isAppError(e) && e.code === 'sidecar_conflict') { setConflict(upd); return; }
+        setFailed({ snapshot, tries: triedBefore + 1 });
+        // said once per state: a retry that fails the same way shows in the status line
+        if (triedBefore === 0 || asked) reportError(e);
+      },
     });
   };
 
   // Auto-save (META-2): a second after the last edit, or at once when focus leaves the form.
-  // Nothing is written while a save runs or a conflict waits for the user's decision, and a
-  // state whose save failed waits for the next edit (Enter in the form still tries it again).
+  // Nothing is written while a save runs or a conflict waits for the user's decision. A state
+  // whose save failed is tried again after `RETRY_AFTER_MS`, then waits for an edit or "retry".
   const saveRef = useRef(save);
   saveRef.current = save;
   const blocked = update.isPending || !!conflict || p.offline;
-  const auto = dirty && !blocked && JSON.stringify(form) !== failed;
+  const failedTries = dirty && failed?.snapshot === JSON.stringify(form) ? failed.tries : 0;
+  const wait = !dirty || blocked ? null : failedTries === 0 ? 1000 : RETRY_AFTER_MS[failedTries - 1] ?? null;
   useEffect(() => {
-    if (!auto) return;
-    const timer = setTimeout(() => saveRef.current(), 1000);
+    if (wait === null) return;
+    const timer = setTimeout(() => saveRef.current(), wait);
     return () => clearTimeout(timer);
-  }, [form, auto]);
+  }, [form, wait, failedTries]);
   const onBlur = (e: React.FocusEvent<HTMLFormElement>) => {
     if (e.relatedTarget && e.currentTarget.contains(e.relatedTarget as Node)) return;
-    if (auto) saveRef.current();
+    if (dirty && !blocked && failedTries === 0) saveRef.current();
   };
-  const status = update.isPending ? 'saving' : dirty ? 'pending' : savedAt ? 'saved' : 'idle';
+  const status = update.isPending ? 'saving' : failedTries > RETRY_AFTER_MS.length ? 'failed' : failedTries > 0 ? 'retrying' : dirty ? 'pending' : savedAt ? 'saved' : 'idle';
 
   return (
     <form className="grid gap-4" onSubmit={(e) => { e.preventDefault(); if (dirty && !blocked) save(); }} onBlur={onBlur} data-testid="metadata-form">
@@ -103,8 +116,9 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
       <Field label={t('project.notes')}><Input value={form.notes} placeholder="0.2 mm, 15 % infill…" onChange={(e) => set('notes', e.target.value)} data-testid="field-notes" /></Field>
       <div className="flex items-center gap-3">
         <span className="inline-flex h-9 items-center gap-1.5 text-xs font-semibold text-muted-foreground" data-testid="autosave-status" data-state={status} aria-live="polite">
-          {status === 'saving' ? <><Loader2 className="size-3.5 animate-spin" />{t('project.autosave.saving')}</> : status === 'pending' ? <><CloudUpload className="size-3.5" />{t('project.autosave.pending')}</> : status === 'saved' ? <><Check className="size-3.5 text-success" />{t('project.autosave.saved')}</> : <>{t('project.autosave.idle')}</>}
+          {status === 'saving' ? <><Loader2 className="size-3.5 animate-spin" />{t('project.autosave.saving')}</> : status === 'pending' ? <><CloudUpload className="size-3.5" />{t('project.autosave.pending')}</> : status === 'retrying' ? <><CloudOff className="size-3.5 text-warning" />{t('project.autosave.retrying')}</> : status === 'failed' ? <><CloudOff className="size-3.5 text-warning" />{t('project.autosave.failed')}</> : status === 'saved' ? <><Check className="size-3.5 text-success" />{t('project.autosave.saved')}</> : <>{t('project.autosave.idle')}</>}
         </span>
+        {(status === 'retrying' || status === 'failed') && <Button type="button" size="sm" variant="outline" disabled={blocked} onClick={() => save(false, true)} data-testid="autosave-retry">{t('common.retry')}</Button>}
         <Tooltip>
           <TooltipTrigger asChild><button type="button" aria-label={t('project.saveHint')} className="rounded-full p-1 text-muted-foreground hover:bg-secondary hover:text-foreground" data-testid="save-hint"><Info className="size-4" /></button></TooltipTrigger>
           <TooltipContent side="right" className="max-w-[40ch]">{t('project.saveHint')}</TooltipContent>

@@ -227,6 +227,8 @@
       "idle": "Saved automatically",
       "pending": "Saving shortly…",
       "saving": "Saving…",
+      "retrying": "Not saved. Trying again…",
+      "failed": "Not saved. Retry, or keep editing.",
       "saved": "All changes saved"
     },
     "previewMenu": "Preview: re-render or choose automatically",
