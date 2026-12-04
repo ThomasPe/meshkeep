@@ -546,6 +546,7 @@
     "deleted": "„{{name}}“ in den Papierkorb verschoben",
     "deleteFileTitle": "„{{name}}“ in den Papierkorb verschieben?",
     "deleteFileBody": "Nur diese Datei wird verschoben. Das Projekt behält seine übrigen Dateien und Metadaten.",
+    "deleteInboxFileBody": "Die Datei verlässt den Eingang. Du kannst sie aus dem Papierkorb wiederherstellen.",
     "fileDeleted": "{{name}} in den Papierkorb verschoben",
     "projectGone": "Der Ordner enthält kein Modell mehr und ist aus der Bibliothek verschwunden.",
     "deleteManyTitle_one": "{{count}} Projekt in den Papierkorb verschieben?",

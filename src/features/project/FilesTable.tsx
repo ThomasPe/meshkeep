@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { DeleteFileDialog } from '@/features/project/DeleteFileDialog';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { FileThumb } from '@/features/project/FileThumb';
 import { useProjectImage } from '@/features/project/ImageGallery';
@@ -134,15 +134,7 @@ export function FilesTable({ projectId, files, offline, packed = null, listing, 
       {packed
         ? <p className="px-1 text-xs text-muted-foreground" data-testid="packed-hint">{t('project.packedHint', { archive: packed })}</p>
         : files.some((f) => f.kind === 'attachment') && <p className="px-1 text-xs text-muted-foreground">{t('project.attachmentHint')}</p>}
-      <Dialog open={!!deleting} onOpenChange={(o) => !o && setDeleting(null)}>
-        <DialogContent data-testid="delete-file-dialog">
-          <DialogHeader><DialogTitle>{t('actions.deleteFileTitle', { name: deleting?.name })}</DialogTitle><DialogDescription>{t('actions.deleteFileBody')}</DialogDescription></DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setDeleting(null)}>{t('common.cancel')}</Button>
-            <Button variant="destructive" disabled={del.isPending} onClick={confirm} data-testid="delete-file-confirm">{t('actions.moveToTrash')}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <DeleteFileDialog name={deleting?.name ?? null} body={t('actions.deleteFileBody')} pending={del.isPending} onConfirm={confirm} onCancel={() => setDeleting(null)} />
     </div>
   );
 }

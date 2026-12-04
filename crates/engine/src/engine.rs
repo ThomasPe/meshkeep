@@ -1215,7 +1215,17 @@ impl Engine {
             packed_notes.extend(p.warnings[warnings_before..].iter().map(|w| format!("{}: {w}", p.rel_path)));
         }
         outcome.warnings.extend(packed_notes);
-        self.index.rebuild_root(id, &outcome.projects)?;
+        // What the walk could not read is not gone (rule 3): the rows below a folder whose
+        // listing failed stay as they are, everything else is replaced (#115).
+        let kept = self
+            .index
+            .rebuild_root_keeping(id, &outcome.projects, |rel| outcome.left_unread(rel))?;
+        if kept > 0 {
+            tracing::warn!("scan of {id}: {kept} project(s) kept, their folders could not be read");
+            outcome
+                .warnings
+                .push(format!("{kept} project(s) kept as they were: their folders could not be read"));
+        }
         let summary = ScanSummary {
             projects: outcome.projects.len() as u32,
             files: outcome.files,
@@ -1371,8 +1381,9 @@ impl Engine {
             .project(id)?
             .ok_or_else(|| EngineError::ProjectNotFound(id.to_string()))?;
         if !p.offline {
-            if let Ok(Some((_, stamp))) = sidecar::read(&self.project_dir(&p)?) {
+            if let Ok(Some((sc, stamp))) = sidecar::read(&self.project_dir(&p)?) {
                 p.sidecar_stamp = Some(stamp);
+                p.notes = sc.printing.notes;
             }
         }
         Ok(p)
@@ -1528,16 +1539,26 @@ impl Engine {
             .filter(|(size, modified, entries)| {
                 *size == archive.size && *modified == Index::stamp(&archive.modified) && !entries.is_empty()
             });
-        let entries = match cached {
-            Some((_, _, entries)) => entries,
+        let (entries, unreadable) = match cached {
+            // the listing is remembered, and with it what it said about entries that cannot
+            // be read: the archive is unchanged, so they still cannot
+            Some((_, _, entries)) => {
+                let mut notes = self.index.warnings_of(&p.id).unwrap_or_default();
+                notes.retain(|w| w.starts_with(packed::UNREADABLE_NOTE));
+                (entries, notes)
+            }
             None => match packed::list_entries(&dir.join(&rel)) {
-                Ok(list) => packed::as_files(&rel, archive.modified, &list),
+                Ok(list) => (
+                    packed::as_files(&rel, archive.modified, &list),
+                    list.iter().filter_map(|e| e.unreadable_note()).collect(),
+                ),
                 Err(e) => {
                     p.warnings.push(format!("packed archive {rel} could not be read: {e}"));
                     return;
                 }
             },
         };
+        p.warnings.extend(unreadable);
         p.files.extend(entries);
         p.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         p.files.dedup_by(|a, b| a.rel_path == b.rel_path);
@@ -2187,16 +2208,21 @@ impl Engine {
         if old_name == new_name {
             return self.get_project(project_id);
         }
+        let new_rel = match current.rel_path.rsplit_once('/') {
+            Some((parent_rel, _)) => format!("{parent_rel}/{new_name}"),
+            None => new_name.clone(),
+        };
+        // `_Originals` or the import's staging folder directly below the root: the scanner
+        // skips them, so the project would disappear at the next scan (#121)
+        if reserved_rel(&new_rel) {
+            return Err(EngineError::NotAllowed(format!("{new_name} is reserved")));
+        }
         let case_only = old_name.eq_ignore_ascii_case(&new_name);
         if new_dir.exists() && !case_only {
             return Err(EngineError::AlreadyExists(new_name));
         }
         std::fs::rename(&old_dir, &new_dir).map_err(crate::error::io_err(&old_dir))?;
 
-        let new_rel = match current.rel_path.rsplit_once('/') {
-            Some((parent_rel, _)) => format!("{parent_rel}/{new_name}"),
-            None => new_name.clone(),
-        };
         let new_id = Project::make_id(&current.root_id, &new_rel);
         self.collections.rename(project_id, &new_id)?;
         self.index.rename_thumb(project_id, &new_id)?;
@@ -2535,12 +2561,7 @@ impl Engine {
         for seg in dest_rel.split('/').filter(|s| !s.is_empty()) {
             validate_dir_name(seg)?;
         }
-        if dest_rel
-            .split('/')
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case(import::INBOX_DIR))
-            || dest_rel.split('/').any(|s| scan::APP_DIRS.contains(&s))
-        {
+        if reserved_rel(&dest_rel) {
             return Err(EngineError::NotAllowed(format!("{dest_rel} is reserved")));
         }
         if root.status == RootStatus::Offline {
@@ -2599,6 +2620,16 @@ impl Engine {
             if dest_rel == current.rel_path || dest_rel.starts_with(&format!("{}/", current.rel_path)) {
                 return Err(EngineError::NotAllowed("a project cannot be moved into itself".into()));
             }
+        }
+        // a project that is called like one of the app's own folders cannot land where the
+        // scanner takes that name for the app's (`Parts/_Originals` moved to the root)
+        let new_rel = if dest_rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{dest_rel}/{name}")
+        };
+        if reserved_rel(&new_rel) {
+            return Err(EngineError::NotAllowed(format!("{new_rel} is reserved")));
         }
         let new_dir = dest_dir.join(&name);
         if new_dir.exists() {
@@ -2692,9 +2723,10 @@ impl Engine {
         for seg in dest_rel.split('/') {
             validate_dir_name(seg)?;
         }
-        if dest_rel
-            .split('/')
-            .any(|s| scan::APP_DIRS.contains(&s) || import::SPECIAL_DIRS.iter().any(|r| r.eq_ignore_ascii_case(s)))
+        if reserved_rel(&dest_rel)
+            || dest_rel
+                .split('/')
+                .any(|s| import::SPECIAL_DIRS.iter().any(|r| r.eq_ignore_ascii_case(s)))
         {
             return Err(EngineError::NotAllowed(format!("{dest_rel} is reserved")));
         }
@@ -2714,6 +2746,16 @@ impl Engine {
             .any(|p| (p.rel_path.is_empty() && !dest_rel.is_empty()) || dest_rel.starts_with(&format!("{}/", p.rel_path)))
         {
             return Err(EngineError::NotAllowed(format!("{dest_rel}: lies inside another project")));
+        }
+        // Nor a folder above projects: a model file directly in it makes that folder a
+        // project, and the scanner then takes everything below for its files. The projects
+        // there would be gone from the library, their sidecars "nested, ignored" (#121).
+        let above = format!("{dest_rel}/");
+        if let Some(below) = in_dest_root.iter().find(|p| p.rel_path.starts_with(&above)) {
+            return Err(EngineError::NotAllowed(format!(
+                "{dest_rel}: holds other projects ({}); files go into a project or a new folder",
+                below.rel_path
+            )));
         }
         let dest_dir = root.path.join(&dest_rel);
         std::fs::create_dir_all(&dest_dir).map_err(crate::error::io_err(&dest_dir))?;
@@ -2966,10 +3008,13 @@ impl Engine {
             packed::strip_prefix(&archive, &all)
         };
         // the project's own project.yaml wins over one inside the archive
-        let entries: Vec<packed::PackedEntry> = packed::list_entries(&archive)?
+        let (entries, unreadable): (Vec<packed::PackedEntry>, Vec<packed::PackedEntry>) = packed::list_entries(&archive)?
             .into_iter()
             .filter(|e| packed::unpacked_rel(&e.name, strip.as_deref()) != crate::model::SIDECAR_FILE_NAME)
-            .collect();
+            .partition(|e| e.unreadable.is_none());
+        // What this build cannot decode stays in the archive, and so the archive stays in the
+        // project whatever was asked: it is the only copy of those files (#118).
+        let keep_archive = keep_archive || !unreadable.is_empty();
         for e in &entries {
             let rel = packed::unpacked_rel(&e.name, strip.as_deref());
             if dir.join(&rel).exists() {
@@ -3027,6 +3072,15 @@ impl Engine {
             return Err(e);
         }
         let mut notes = Vec::new();
+        if !unreadable.is_empty() {
+            let names: Vec<&str> = unreadable.iter().take(5).map(|e| e.name.as_str()).collect();
+            let more = if unreadable.len() > names.len() { ", ..." } else { "" };
+            notes.push(format!(
+                "{archive_rel}: {} file(s) could not be unpacked ({}{more}); the archive was kept, open it with another program for those",
+                unreadable.len(),
+                names.join(", "),
+            ));
+        }
         if !keep_archive {
             if let Err(e) = (self.deleter)(&archive) {
                 notes.push(format!("{archive_rel}: unpacked, but the archive could not be removed: {e}"));
@@ -3137,6 +3191,19 @@ fn move_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
         return Err(e);
     }
     std::fs::remove_dir_all(src)
+}
+
+/// Whether a path below a root (`/` separators) is one of the app's own folders or lies in
+/// one: `_Inbox`, `_Originals` and the import's staging folder directly below the root (the
+/// scanner skips them, so a project put there is gone from the library, and the staging
+/// folder is emptied by the next import of the same name), `.cache` and `.meshkeep` at any
+/// depth. Names compare without case: on Windows and macOS `_originals` is the same folder.
+fn reserved_rel(rel: &str) -> bool {
+    let special = rel
+        .split('/')
+        .next()
+        .is_some_and(|first| import::SPECIAL_DIRS.iter().any(|s| s.eq_ignore_ascii_case(first)));
+    special || rel.split('/').any(|seg| scan::APP_DIRS.iter().any(|d| d.eq_ignore_ascii_case(seg)))
 }
 
 pub(crate) fn validate_dir_name(name: &str) -> Result<String> {

@@ -27,6 +27,22 @@ pub struct PackedEntry {
     pub name: String,
     /// Uncompressed size.
     pub size: u64,
+    /// Why this build cannot read the entry's bytes (a compression method it has no decoder
+    /// for, a password); `None` for an entry that can be read.
+    pub unreadable: Option<String>,
+}
+
+/// How a project warning about an entry that cannot be read starts. Listings are remembered
+/// while the archive is unchanged, and these warnings are carried over with them.
+pub const UNREADABLE_NOTE: &str = "packed archive entry cannot be read: ";
+
+impl PackedEntry {
+    /// The project warning for an entry that cannot be read.
+    pub fn unreadable_note(&self) -> Option<String> {
+        self.unreadable
+            .as_ref()
+            .map(|why| format!("{UNREADABLE_NOTE}{} ({why})", self.name))
+    }
 }
 
 fn zip_err(path: &Path) -> impl FnOnce(zip::result::ZipError) -> EngineError + '_ {
@@ -56,11 +72,17 @@ fn junk(name: &str) -> bool {
 }
 
 /// The archive's file entries (no directories, no macOS/Windows droppings, no unsafe paths).
+///
+/// Read from the archive's directory alone. Opening each entry builds its decoder, which
+/// fails for what this build cannot decode (Deflate64 from Windows Explorer, LZMA, bzip2 or
+/// zstd from 7-Zip, a password): those entries used to drop out of the listing without a
+/// word, and unpacking then sent the archive, their only copy, to the trash (#118). They
+/// are listed and marked instead.
 pub fn list_entries(archive: &Path) -> Result<Vec<PackedEntry>> {
-    let mut zip = open(archive)?;
+    let zip = open(archive)?;
     let mut out = Vec::new();
     for i in 0..zip.len() {
-        let Ok(entry) = zip.by_index(i) else { continue };
+        let entry = zip.by_index_data(i).map_err(zip_err(archive))?;
         if entry.is_dir() {
             continue;
         }
@@ -70,7 +92,18 @@ pub fn list_entries(archive: &Path) -> Result<Vec<PackedEntry>> {
         if junk(&name) || !safe_name(&name) {
             continue;
         }
-        out.push(PackedEntry { name, size: entry.size() });
+        let unreadable = if entry.encrypted() {
+            Some("password-protected".to_string())
+        } else if !zip::SUPPORTED_COMPRESSION_METHODS.contains(&entry.compression()) {
+            Some(format!("compression method {} is not supported", entry.compression()))
+        } else {
+            None
+        };
+        out.push(PackedEntry {
+            name,
+            size: entry.size(),
+            unreadable,
+        });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out.dedup_by(|a, b| a.name == b.name);

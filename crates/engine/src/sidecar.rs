@@ -42,7 +42,16 @@ pub fn read(project_dir: &Path) -> Result<Option<(Sidecar, SidecarStamp)>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(EngineError::Io { path, source: e }),
     };
-    let text = fs::read_to_string(&path).map_err(io_err(&path))?;
+    // Bytes first: a file saved as UTF-16 or ANSI (Notepad, with an umlaut in it) is a sidecar
+    // that does not parse, not a disk error. As an I/O error it stopped the scan of the whole
+    // root (#116).
+    let bytes = fs::read(&path).map_err(io_err(&path))?;
+    let text = String::from_utf8(bytes).map_err(|e| {
+        EngineError::SidecarInvalid(format!(
+            "not UTF-8 text (byte {}); save the file as UTF-8",
+            e.utf8_error().valid_up_to()
+        ))
+    })?;
     let sidecar: Sidecar = serde_yaml_ng::from_str(&text).map_err(|e| EngineError::SidecarInvalid(e.to_string()))?;
     Ok(Some((sidecar, SidecarStamp::from_meta(&meta))))
 }

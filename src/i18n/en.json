@@ -546,6 +546,7 @@
     "deleted": "“{{name}}” moved to trash",
     "deleteFileTitle": "Move “{{name}}” to the trash?",
     "deleteFileBody": "Only this file is moved. The project keeps its other files and metadata.",
+    "deleteInboxFileBody": "The file leaves the inbox. You can restore it from the trash.",
     "fileDeleted": "{{name}} moved to trash",
     "projectGone": "The folder no longer contains a model and left the library.",
     "deleteManyTitle_one": "Move {{count}} project to the trash?",

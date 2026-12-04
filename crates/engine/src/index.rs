@@ -201,18 +201,35 @@ impl Index {
 
     /// Replaces all rows of a root with the given projects, in one transaction.
     pub fn rebuild_root(&mut self, root_id: &str, projects: &[Project]) -> Result<()> {
+        self.rebuild_root_keeping(root_id, projects, |_| false).map(|_| ())
+    }
+
+    /// Like `rebuild_root` for a scan that could not read all of the root: a row the scan
+    /// did not return stays when `keep(rel_path)` says the scan could not see it. Returns
+    /// how many rows were kept that way.
+    pub fn rebuild_root_keeping(&mut self, root_id: &str, projects: &[Project], keep: impl Fn(&str) -> bool) -> Result<u32> {
         self.revision += 1;
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM projects_fts WHERE id IN (SELECT id FROM projects WHERE root_id = ?1)",
-            params![root_id],
-        )?;
-        tx.execute("DELETE FROM projects WHERE root_id = ?1", params![root_id])?;
+        let found: std::collections::HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, rel_path FROM projects WHERE root_id = ?1")?;
+            let rows = stmt.query_map(params![root_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut kept = 0;
+        for (id, rel_path) in &rows {
+            if !found.contains(id.as_str()) && keep(rel_path) {
+                kept += 1;
+                continue;
+            }
+            tx.execute("DELETE FROM projects_fts WHERE id = ?1", params![id])?;
+            tx.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        }
         for p in projects {
             Self::insert_project(&tx, p)?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(kept)
     }
 
     /// Inserts or replaces a single project (after a watcher event or a metadata edit).
@@ -362,6 +379,7 @@ impl Index {
                     tags: Vec::new(),
                     material: r.get(8)?,
                     supports_required: r.get::<_, Option<i32>>(9)?.map(|v| v != 0),
+                    notes: None,
                     thumbnail: r.get(10)?,
                     files: Vec::new(),
                     total_bytes: r.get::<_, i64>(11)? as u64,
@@ -402,6 +420,15 @@ impl Index {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(Some(p))
+    }
+
+    /// The warnings the index holds for a project; none for one it does not know.
+    pub fn warnings_of(&self, project_id: &str) -> Result<Vec<String>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT warnings FROM projects WHERE id = ?1", params![project_id], |r| r.get(0))
+            .optional()?;
+        Ok(raw.and_then(|w| serde_json::from_str(&w).ok()).unwrap_or_default())
     }
 
     /// What the index remembers of a packed archive: the archive's own size and modified
@@ -1024,6 +1051,7 @@ mod tests {
             tags: tags.iter().map(|s| s.to_string()).collect(),
             material: None,
             supports_required: None,
+            notes: None,
             thumbnail: None,
             files: files
                 .iter()
@@ -1149,6 +1177,37 @@ mod tests {
         assert_eq!(ix.count(None).unwrap().0, 1);
         ix.mark_root_offline("r1", true).unwrap();
         assert!(ix.list(&ListQuery::default(), None).unwrap()[0].offline);
+    }
+
+    /// #115: a scan that could not read all of a root replaces what it saw and keeps the rest.
+    #[test]
+    fn rebuild_root_keeping_spares_the_rows_the_scan_could_not_see() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ix = Index::open(&dir.path().join("index.db")).unwrap();
+        let p = |rel: &str, title: &str| proj(&format!("r1:{rel}"), rel, title, &[], &["m.stl"]);
+        ix.rebuild_root(
+            "r1",
+            &[p("Open", "Open"), p("Locked/A", "A"), p("Locked/B", "B"), p("Gone", "Gone")],
+        )
+        .unwrap();
+        let before = ix.revision();
+        let kept = ix
+            .rebuild_root_keeping("r1", &[p("Open", "Open, read again"), p("Locked/B", "B, read again")], |rel| {
+                rel.starts_with("Locked/")
+            })
+            .unwrap();
+        assert_eq!(kept, 1, "Locked/A; Locked/B was found and is replaced");
+        assert!(ix.revision() > before);
+        let mut titles: Vec<String> = ix.list(&ListQuery::default(), None).unwrap().into_iter().map(|s| s.title).collect();
+        titles.sort();
+        assert_eq!(titles, vec!["A", "B, read again", "Open, read again"]);
+        assert_eq!(
+            ix.project("r1:Locked/A").unwrap().unwrap().files.len(),
+            1,
+            "the kept row keeps its files"
+        );
+        assert_eq!(ix.warnings_of("r1:Locked/A").unwrap(), Vec::<String>::new());
+        assert_eq!(ix.warnings_of("r1:nope").unwrap(), Vec::<String>::new());
     }
 
     #[test]

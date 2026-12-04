@@ -1620,6 +1620,7 @@ fn plain_deleter(engine: &mut Engine) {
 fn packing_removes_empty_folders_and_only_those() {
     let data = tempfile::tempdir().unwrap();
     let lib = tempfile::tempdir().unwrap();
+    #[cfg_attr(not(unix), allow(unused_variables))] // the target of the link below
     let elsewhere = tempfile::tempdir().unwrap();
     let kit = lib.path().join("Kit");
     touch(&kit.join("kit.stl"), 300);
@@ -2019,4 +2020,323 @@ fn an_entry_gone_from_a_packed_archive_is_dropped_by_the_next_scan() {
     assert!(!engine.has_file(&id, "Clip.zip/b.stl"));
     assert!(engine.has_file(&id, "Clip.zip/a.stl"));
     assert_eq!(engine.online_root_of("no-such-project"), None);
+}
+
+// ---- codebase review 2026-11-20, data loss and crashes (#114 to #121) ---------------------
+
+/// Takes away the right to list a folder until it is dropped: what a share that dropped or
+/// a folder of another account looks like to a scan. `None` where that does not bind the
+/// account the tests run as (root); such a run has nothing to check.
+struct Unlistable(std::path::PathBuf);
+
+impl Unlistable {
+    fn new(dir: &Path) -> Option<Unlistable> {
+        let guard = Unlistable(dir.to_path_buf());
+        guard.set(true);
+        if fs::read_dir(dir).is_ok() {
+            eprintln!("skipped: {} can still be listed by this account", dir.display());
+            return None;
+        }
+        Some(guard)
+    }
+
+    #[cfg(unix)]
+    fn set(&self, deny: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if deny { 0o000 } else { 0o755 };
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(mode));
+    }
+
+    #[cfg(windows)]
+    fn set(&self, deny: bool) {
+        // "Everyone" by its SID, so the language of the system does not matter
+        let mut cmd = std::process::Command::new("icacls");
+        cmd.arg(&self.0);
+        if deny {
+            cmd.args(["/deny", "*S-1-1-0:(RD)"]);
+        } else {
+            cmd.args(["/remove:d", "*S-1-1-0"]);
+        }
+        let _ = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
+}
+
+impl Drop for Unlistable {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
+fn rel_paths(engine: &Engine) -> Vec<String> {
+    let mut rels: Vec<String> = engine
+        .list_projects(&ListQuery::default())
+        .unwrap()
+        .into_iter()
+        .map(|p| p.rel_path)
+        .collect();
+    rels.sort();
+    rels
+}
+
+/// #115, rule 3: a root that is there but cannot be listed is offline, not empty.
+#[test]
+fn a_root_that_cannot_be_listed_is_offline_and_keeps_its_projects() {
+    use meshkeep_engine::model::RootStatus;
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    touch(&lib.path().join("A/a.stl"), 10);
+    touch(&lib.path().join("B/b.stl"), 10);
+    let mut engine = Engine::open(data.path()).unwrap();
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(rel_paths(&engine), vec!["A", "B"]);
+
+    let Some(locked) = Unlistable::new(lib.path()) else { return };
+    // a manual scan, the one that may take an empty folder at its word
+    let scan = engine.scan_root(&root.id, |_| {});
+    assert!(matches!(scan, Err(EngineError::RootOffline(_))), "{scan:?}");
+    assert_eq!(rel_paths(&engine), vec!["A", "B"], "the projects stay");
+    assert!(engine.list_projects(&ListQuery::default()).unwrap().iter().all(|p| p.offline));
+    assert_eq!(engine.root(&root.id).unwrap().status, RootStatus::Offline);
+
+    drop(locked);
+    assert_eq!(engine.scan_root(&root.id, |_| {}).unwrap().projects, 2);
+    assert_eq!(engine.root(&root.id).unwrap().status, RootStatus::Online);
+    assert!(engine.list_projects(&ListQuery::default()).unwrap().iter().all(|p| !p.offline));
+}
+
+/// #115: what lies below a folder the scan could not list was not seen, which is not the
+/// same as deleted. Everything the scan did see is still replaced.
+#[test]
+fn projects_below_a_folder_that_cannot_be_listed_stay_in_the_index() {
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    touch(&lib.path().join("Open/a.stl"), 10);
+    touch(&lib.path().join("Locked/Deep/b.stl"), 10);
+    touch(&lib.path().join("Locked/Other/c.stl"), 10);
+    touch(&lib.path().join("Solo/d.stl"), 10);
+    touch(&lib.path().join("Gone/e.stl"), 10);
+    let mut engine = Engine::open(data.path()).unwrap();
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(rel_paths(&engine), vec!["Gone", "Locked/Deep", "Locked/Other", "Open", "Solo"]);
+
+    fs::remove_dir_all(lib.path().join("Gone")).unwrap();
+    touch(&lib.path().join("New/f.stl"), 10);
+    // a folder above projects, and a folder that is a project itself
+    let Some(above) = Unlistable::new(&lib.path().join("Locked")) else {
+        return;
+    };
+    let Some(project) = Unlistable::new(&lib.path().join("Solo")) else {
+        return;
+    };
+    let report = engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(report.projects, 2, "what the scan could read: New and Open");
+    assert_eq!(
+        rel_paths(&engine),
+        vec!["Locked/Deep", "Locked/Other", "New", "Open", "Solo"],
+        "Gone is gone, the unread ones are kept: {:?}",
+        report.warnings
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("3 project(s) kept")),
+        "{:?}",
+        report.warnings
+    );
+
+    // readable again: the next scan is the whole truth
+    drop(above);
+    drop(project);
+    fs::remove_dir_all(lib.path().join("Locked/Other")).unwrap();
+    assert_eq!(engine.scan_root(&root.id, |_| {}).unwrap().projects, 4);
+    assert_eq!(rel_paths(&engine), vec!["Locked/Deep", "New", "Open", "Solo"]);
+}
+
+/// #114: the printing notes reach the form, and a save that names one field leaves the
+/// others as the file has them.
+#[test]
+fn printing_notes_are_read_and_an_edit_of_one_field_keeps_the_rest() {
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    touch(&lib.path().join("Vase/vase.stl"), 10);
+    let yaml = lib.path().join("Vase/project.yaml");
+    fs::write(&yaml, "metadata:\n  title: Vase\nprinting:\n  notes: 0.2 mm, vase mode\n").unwrap();
+    let mut engine = Engine::open(data.path()).unwrap();
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    let id = engine.list_projects(&ListQuery::default()).unwrap()[0].id.clone();
+
+    let read = engine.get_project(&id).unwrap();
+    assert_eq!(read.notes.as_deref(), Some("0.2 mm, vase mode"));
+    assert_eq!(read.supports_required, None);
+
+    let saved = engine
+        .update_metadata(
+            &id,
+            UpdateMetadata {
+                title: Some("Spiral Vase".into()),
+                expected_stamp: read.sidecar_stamp,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(saved.title, "Spiral Vase");
+    assert_eq!(
+        saved.notes.as_deref(),
+        Some("0.2 mm, vase mode"),
+        "what a save returns carries the notes too"
+    );
+    assert_eq!(saved.supports_required, None);
+    let text = fs::read_to_string(&yaml).unwrap();
+    assert!(text.contains("notes: 0.2 mm, vase mode"), "{text}");
+    assert!(!text.contains("supports_required"), "{text}");
+}
+
+/// Rewrites the compression method of one entry, in its local header and in the archive's
+/// directory, to bzip2 (12): a method this build has no decoder for, as 7-Zip writes it.
+fn mark_bzip2(zip_path: &Path, entry: &str) {
+    let mut bytes = fs::read(zip_path).unwrap();
+    let mut patched = 0;
+    for (signature, method_at, name_len_at, name_at) in [(&b"PK\x03\x04"[..], 8, 26, 30), (&b"PK\x01\x02"[..], 10, 28, 46)] {
+        let mut i = 0;
+        while i + name_at <= bytes.len() {
+            if &bytes[i..i + 4] == signature {
+                let len = u16::from_le_bytes([bytes[i + name_len_at], bytes[i + name_len_at + 1]]) as usize;
+                if bytes.get(i + name_at..i + name_at + len) == Some(entry.as_bytes()) {
+                    bytes[i + method_at..i + method_at + 2].copy_from_slice(&12u16.to_le_bytes());
+                    patched += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    assert_eq!(patched, 2, "local header and directory entry of {entry}");
+    fs::write(zip_path, bytes).unwrap();
+}
+
+/// #118: an entry the zip reader cannot decode is listed with a warning, and unpacking
+/// keeps the archive: it is the only copy of that file.
+#[test]
+fn a_packed_entry_that_cannot_be_decoded_is_listed_and_unpacking_keeps_the_archive() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    let zip = lib.path().join("Clip/Clip.zip");
+    write_zip(&zip, &[("a.stl", b"solid a"), ("b.stl", b"solid b, a bit longer")]);
+    mark_bzip2(&zip, "b.stl");
+    fs::write(lib.path().join("Clip/project.yaml"), "packed: Clip.zip\n").unwrap();
+
+    let mut engine = Engine::open(data.path()).unwrap();
+    let removed = std::sync::Arc::new(AtomicU32::new(0));
+    let counter = removed.clone();
+    engine.set_deleter(std::sync::Arc::new(move |p: &Path| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        fs::remove_file(p)
+    }));
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    let id = engine.list_projects(&ListQuery::default()).unwrap()[0].id.clone();
+    let listed = |engine: &Engine| {
+        let p = engine.get_project(&id).unwrap();
+        assert!(engine.has_file(&id, "Clip.zip/a.stl"), "{:?}", p.files);
+        assert!(
+            engine.has_file(&id, "Clip.zip/b.stl"),
+            "listed although it cannot be read: {:?}",
+            p.files
+        );
+        let notes: Vec<&String> = p.warnings.iter().filter(|w| w.contains("cannot be read")).collect();
+        assert_eq!(notes.len(), 1, "{:?}", p.warnings);
+        assert!(notes[0].contains("b.stl"), "{:?}", p.warnings);
+    };
+    listed(&engine);
+    // the second scan takes the listing from the index; the warning comes with it
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    listed(&engine);
+    assert_eq!(engine.locate(&id, "Clip.zip/a.stl").unwrap().read().unwrap(), b"solid a");
+    assert!(engine.locate(&id, "Clip.zip/b.stl").unwrap().read().is_err());
+
+    // "unpack" without `keep_archive`: the archive would go to the trash
+    let (unpacked, notes) = engine.unpack_project(&id, false, &mut |_| {}).unwrap();
+    assert_eq!(removed.load(Ordering::SeqCst), 0, "nothing was removed");
+    assert!(zip.is_file(), "the archive stays");
+    assert_eq!(fs::read(lib.path().join("Clip/a.stl")).unwrap(), b"solid a");
+    assert!(!lib.path().join("Clip/b.stl").exists());
+    assert_eq!(unpacked.packed, None);
+    assert!(
+        notes.iter().any(|n| n.contains("b.stl") && n.contains("archive was kept")),
+        "{notes:?}"
+    );
+}
+
+/// #121: the app's own folders are no place for a project, and a file moved into a folder
+/// above projects would turn that folder into one project that swallows them.
+#[test]
+fn moves_and_renames_refuse_reserved_folders_and_folders_above_projects() {
+    use meshkeep_engine::MoveFilesDest;
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    touch(&lib.path().join("Gridfinity/Bins/bin.stl"), 10);
+    touch(&lib.path().join("Gridfinity/Lids/lid.stl"), 10);
+    touch(&lib.path().join("Parts/_Originals/part.stl"), 10);
+    touch(&lib.path().join("Loose/x.stl"), 10);
+    touch(&lib.path().join("Loose/y.stl"), 10);
+    let mut engine = Engine::open(data.path()).unwrap();
+    plain_deleter(&mut engine);
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    let before = rel_paths(&engine);
+    assert_eq!(before, vec!["Gridfinity/Bins", "Gridfinity/Lids", "Loose", "Parts/_Originals"]);
+    let id = |rel: &str| format!("{}:{rel}", root.id);
+
+    // move_projects: a destination in one of the app's folders, in any spelling
+    for dest in [
+        "_Originals",
+        "_originals",
+        "_Originals/2026",
+        ".meshkeep-import",
+        "_Inbox",
+        "Decor/.meshkeep",
+    ] {
+        let moved = engine.move_projects(&[id("Loose")], &root.id, dest);
+        assert!(matches!(moved, Err(EngineError::NotAllowed(_))), "{dest}: {moved:?}");
+    }
+    // ... and a project that is called like one of them cannot land directly below the root
+    let report = engine.move_projects(&[id("Parts/_Originals")], &root.id, "").unwrap();
+    assert!(report.moved.is_empty());
+    assert!(report.failed[0].message.contains("reserved"), "{:?}", report.failed);
+
+    // rename_project: directly below the root the names are taken, further down they are not
+    for name in ["_Originals", "_ORIGINALS", ".meshkeep-import", "_Inbox"] {
+        let renamed = engine.rename_project(&id("Loose"), name);
+        assert!(matches!(renamed, Err(EngineError::NotAllowed(_))), "{name}: {renamed:?}");
+    }
+    assert!(lib.path().join("Loose/x.stl").is_file());
+
+    // move_files: a folder that holds projects is neither a project nor a new folder
+    let dest = |rel: &str| MoveFilesDest {
+        root_id: root.id.clone(),
+        rel: rel.to_string(),
+    };
+    let above = engine.move_files(&id("Loose"), &["x.stl".to_string()], &dest("Gridfinity"));
+    assert!(
+        matches!(&above, Err(EngineError::NotAllowed(m)) if m.contains("holds other projects")),
+        "{above:?}"
+    );
+    let reserved = engine.move_files(&id("Loose"), &["x.stl".to_string()], &dest("_Originals"));
+    assert!(matches!(reserved, Err(EngineError::NotAllowed(_))), "{reserved:?}");
+    assert!(lib.path().join("Loose/x.stl").is_file());
+    assert!(!lib.path().join("Gridfinity/x.stl").exists());
+
+    // nothing moved, and a scan finds what it found before
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(rel_paths(&engine), before);
+
+    // the neighbours of the refused cases still work
+    let into_project = engine
+        .move_files(&id("Loose"), &["x.stl".to_string()], &dest("Gridfinity/Bins"))
+        .unwrap();
+    assert!(into_project.failed.is_empty(), "{:?}", into_project.failed);
+    assert!(lib.path().join("Gridfinity/Bins/x.stl").is_file());
+    let deeper = engine.rename_project(&id("Gridfinity/Lids"), "_Originals").unwrap();
+    assert_eq!(deeper.rel_path, "Gridfinity/_Originals");
 }

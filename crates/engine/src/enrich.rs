@@ -626,7 +626,14 @@ fn license_phrase(html: &str) -> Option<String> {
         "standard digital file license",
     ] {
         if let Some(i) = text.find(key) {
-            let snippet = &html[i..(i + 80).min(html.len())];
+            // `i` is a char boundary (the keys are ASCII and lowercasing ASCII keeps every
+            // offset), `i + 80` need not be: cutting inside an umlaut or an en dash panics,
+            // and the release profile aborts on a panic (#117).
+            let mut end = (i + 80).min(html.len());
+            while !html.is_char_boundary(end) {
+                end -= 1;
+            }
+            let snippet = &html[i..end];
             let snippet = snippet.split('<').next().unwrap_or(snippet);
             if let Some(l) = hints::normalize_license(snippet) {
                 return Some(l);
@@ -693,6 +700,20 @@ mod tests {
 
     const PRINTABLES: &str = include_str!("../tests/fixtures/pages/printables.html");
     const THINGIVERSE: &str = include_str!("../tests/fixtures/pages/thingiverse.html");
+
+    /// #117: the 80 bytes after a license phrase may end inside a character. That slice
+    /// panicked, and a release build aborts on a panic.
+    #[test]
+    fn license_phrase_cuts_at_a_character_boundary() {
+        for tail in ["\u{e4}", "\u{2013}", "\u{1f600}"] {
+            for pad in 70..80 {
+                let html = format!("<p>cc by{}{tail}{tail} and more text</p>", "x".repeat(pad));
+                let _ = license_phrase(&html);
+            }
+        }
+        let umlauts = format!("Lizenz: CC BY-SA 4.0 {}", "\u{e4}".repeat(60));
+        assert_eq!(license_phrase(&umlauts).as_deref(), Some("CC-BY-SA-4.0"));
+    }
 
     #[test]
     fn printables_page() {

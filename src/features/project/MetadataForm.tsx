@@ -41,7 +41,7 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
 
   const save = (force = false) => {
     const snapshot = JSON.stringify(form);
-    const upd: UpdateMetadata = { title: form.title, creator: form.creator, license: form.license === NONE ? '' : form.license, source_url: form.source_url, description: form.description, tags: form.tags, recommended_material: form.material === NONE ? '' : form.material, supports_required: form.supports, notes: form.notes, expected_stamp: p.sidecar_stamp ?? null, force };
+    const upd: UpdateMetadata = { ...changes(toForm(p), form), expected_stamp: p.sidecar_stamp ?? null, force };
     sent.current = snapshot;
     update.mutate({ id: p.id, update: upd }, {
       onSuccess: () => { setConflict(null); setSavedAt(Date.now()); },
@@ -93,7 +93,7 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
         </Field>
         <Field label={t('project.supportsRequired')}><div className="flex h-9 items-center"><Switch checked={form.supports} onCheckedChange={(v) => set('supports', v)} /></div></Field>
       </div>
-      <Field label={t('project.notes')}><Input value={form.notes} placeholder="0.2 mm, 15 % infill…" onChange={(e) => set('notes', e.target.value)} /></Field>
+      <Field label={t('project.notes')}><Input value={form.notes} placeholder="0.2 mm, 15 % infill…" onChange={(e) => set('notes', e.target.value)} data-testid="field-notes" /></Field>
       <div className="flex items-center gap-3">
         <span className="inline-flex h-9 items-center gap-1.5 text-xs font-semibold text-muted-foreground" data-testid="autosave-status" data-state={status} aria-live="polite">
           {status === 'saving' ? <><Loader2 className="size-3.5 animate-spin" />{t('project.autosave.saving')}</> : status === 'pending' ? <><CloudUpload className="size-3.5" />{t('project.autosave.pending')}</> : status === 'saved' ? <><Check className="size-3.5 text-success" />{t('project.autosave.saved')}</> : <>{t('project.autosave.idle')}</>}
@@ -118,7 +118,27 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
 }
 
 function toForm(p: Project) {
-  return { title: p.title, creator: p.creator ?? '', license: p.license ?? NONE, source_url: p.source_url ?? '', description: p.description ?? '', tags: p.tags, material: p.material ?? NONE, supports: p.supports_required ?? false, notes: '' };
+  return { title: p.title, creator: p.creator ?? '', license: p.license ?? NONE, source_url: p.source_url ?? '', description: p.description ?? '', tags: p.tags, material: p.material ?? NONE, supports: p.supports_required ?? false, notes: p.notes ?? '' };
+}
+
+/**
+ * Only what the user changed. The form shows a value for every field, also for the ones the
+ * sidecar does not set (a switch is off, a text is empty); sending them all wrote
+ * `supports_required: false` into every project that was edited and cleared whatever the
+ * form could not show (#114). A field that was not touched is not part of the save.
+ */
+function changes(base: ReturnType<typeof toForm>, form: ReturnType<typeof toForm>): UpdateMetadata {
+  const u: UpdateMetadata = {};
+  if (form.title !== base.title) u.title = form.title;
+  if (form.creator !== base.creator) u.creator = form.creator;
+  if (form.license !== base.license) u.license = form.license === NONE ? '' : form.license;
+  if (form.source_url !== base.source_url) u.source_url = form.source_url;
+  if (form.description !== base.description) u.description = form.description;
+  if (JSON.stringify(form.tags) !== JSON.stringify(base.tags)) u.tags = form.tags;
+  if (form.material !== base.material) u.recommended_material = form.material === NONE ? '' : form.material;
+  if (form.supports !== base.supports) u.supports_required = form.supports;
+  if (form.notes !== base.notes) u.notes = form.notes;
+  return u;
 }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {

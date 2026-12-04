@@ -274,6 +274,12 @@ pub struct Project {
     pub tags: Vec<String>,
     pub material: Option<String>,
     pub supports_required: Option<bool>,
+    /// `printing.notes` of the sidecar. Like `sidecar_stamp` it comes from the file, not
+    /// from the index: present on a project read through `Engine::get_project` or returned
+    /// by a write, `None` in what the index hands out. The metadata form shows it, and a
+    /// form that showed "empty" instead used to write that back (#114).
+    #[serde(default)]
+    pub notes: Option<String>,
     pub thumbnail: Option<String>,
     pub files: Vec<FileEntry>,
     pub total_bytes: u64,
