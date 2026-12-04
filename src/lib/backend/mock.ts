@@ -35,6 +35,7 @@ function mk(root_id: string, rel_path: string, title: string, o: Partial<MockPro
     tags: o.tags ?? [],
     material: o.material ?? null,
     supports_required: o.supports_required ?? null,
+    notes: o.notes ?? null,
     thumbnail: null,
     files,
     total_bytes: files.reduce((a, x) => a + x.size, 0),
@@ -95,7 +96,7 @@ export function createMockBackend(): Backend {
     mk('r1', 'Projects/Desk/Cable Clips', 'Cable Clips', { creator: 'Maker Mia', tags: ['cable', 'organizer'], material: 'TPU', has_sidecar: false, files: [f('clip_6mm.stl', 0.4 * MB), f('clip_8mm.stl', 0.4 * MB), f('clip_10mm.stl', 0.4 * MB)], daysAgo: 0 }),
     mk('r1', 'Projects/Tabletop/Dice Tower', 'Dice Tower', { creator: 'TableTop Forge', license: 'CC-BY-NC-SA-4.0', tags: ['tabletop', 'gaming'], material: 'PLA', files: [f('tower.3mf', 31 * MB)], daysAgo: 45 }),
     mk('r1', 'Projects/Gridfinity/Rugged Box', 'Gridfinity Rugged Box', { creator: 'Pred', license: 'CC-BY-NC-SA-4.0', tags: ['gridfinity', 'storage'], material: 'PETG', files: [f('box_body.stl', 44 * MB), f('box_lid.stl', 31 * MB), f('latch_x2.stl', 3 * MB)], daysAgo: 2 }),
-    mk('r1', 'Projects/Mechanical/Planetary Gearbox', 'Planetary Gearbox', { creator: 'GearWorks', license: 'MIT', tags: ['mechanical', 'functional'], material: 'PETG', files: [f('ring.stl', 9 * MB), f('sun.stl', 3 * MB), f('planet_x3.stl', 6 * MB), f('carrier.stl', 9 * MB), f('Planetary_Gearbox_Complete_Assembly_v3_final_export_for_printing.stl', 12 * MB)], daysAgo: 80 }),
+    mk('r1', 'Projects/Mechanical/Planetary Gearbox', 'Planetary Gearbox', { creator: 'GearWorks', license: 'MIT', tags: ['mechanical', 'functional'], material: 'PETG', notes: '0.15 mm, 4 perimeters', files: [f('ring.stl', 9 * MB), f('sun.stl', 3 * MB), f('planet_x3.stl', 6 * MB), f('carrier.stl', 9 * MB), f('Planetary_Gearbox_Complete_Assembly_v3_final_export_for_printing.stl', 12 * MB)], daysAgo: 80 }),
     mk('r1', 'Projects/Decor/Planter', 'Self-watering Planter', { creator: 'Lena Hofer', tags: ['decor', 'garden'], has_sidecar: false, files: [f('planter_outer.stl', 9 * MB), f('planter_inner.stl', 5 * MB)], daysAgo: 100 }),
     mk('r1', 'Projects/Gridfinity/Bins', 'Gridfinity Bins 1×1 to 2×3', { creator: 'Zach Freedman', license: 'CC-BY-NC-SA-4.0', tags: ['gridfinity', 'organizer'], material: 'PLA', files: [f('bin_1x1.stl', 3 * MB), f('bin_1x2.stl', 5 * MB), f('bin_2x2.stl', 9 * MB), f('bin_2x3.stl', 14 * MB)], daysAgo: 120 }),
   ];
@@ -203,6 +204,27 @@ export function createMockBackend(): Backend {
   const delay = (ms = 30) => new Promise((r) => setTimeout(r, ms));
   const find = (id: string) => { const p = projects.find((x) => x.id === id); if (!p) throw err('not_found', `project not found: ${id}`); return p; };
 
+  // Tests play what happens outside the window:
+  // window.__mockExternalEdit(id, patch): another program writes project.yaml (new values, a new
+  // stamp) and the watcher tells the window;
+  // window.__mockHoldOffline(rootId): a scan found the root's folder empty, kept its projects
+  // and set it offline, as the engine does for a mount point without its share.
+  const hooks = window as unknown as { __mockExternalEdit?: (id: string, patch: Partial<MockProject>) => void; __mockHoldOffline?: (rootId: string) => void };
+  hooks.__mockExternalEdit = (id, patch) => {
+    const p = find(id);
+    Object.assign(p, patch);
+    p.sidecar_stamp = { mtime_unix_nanos: String(Date.now() * 1e6 + 7), size: 777 };
+    listeners.proj.forEach((cb) => cb({ projectId: id }));
+  };
+  hooks.__mockHoldOffline = (rootId) => {
+    const r = roots.find((x) => x.id === rootId);
+    if (!r) return;
+    r.status = 'offline';
+    r.last_error = `folder is empty: ${r.path} (a share that is not connected?); rescan it if the projects are gone`;
+    for (const p of projects) if (p.root_id === rootId) p.offline = true;
+    listeners.lib.forEach((cb) => cb({ rootId, report: null, reason: 'watch' }));
+  };
+
   return {
     kind: 'mock',
     async appInfo() { return { version: '0.1.0-mock', dataDir: 'in-memory', testMode: false, e2eBuild: false, updater: true, store: false, channel: 'stable', os: 'browser', arch: 'n/a', webview: navigator.userAgent.split(') ').pop() ?? '', osVersion: 'Browser' }; },
@@ -225,7 +247,15 @@ export function createMockBackend(): Backend {
     async scanRoot(id) {
       const r = roots.find((x) => x.id === id);
       if (!r) throw err('not_found', id);
-      if (r.status === 'offline') throw err('root_offline', `root is offline: ${r.path}`);
+      // Like the engine: a root that is offline is read all the same, and only one whose folder
+      // is out of reach fails. One that is held offline over an empty folder (its projects
+      // kept) is scanned, which is the user saying that the projects are gone.
+      if (r.status === 'offline') {
+        if (!r.last_error?.startsWith('folder is empty')) throw err('root_offline', `root is offline: ${r.path}`);
+        for (let k = projects.length - 1; k >= 0; k--) if (projects[k]!.root_id === id) projects.splice(k, 1);
+        r.status = 'online';
+        r.last_error = null;
+      }
       const n = projects.filter((p) => p.root_id === id).length;
       for (let i = 1; i <= 5; i++) { await delay(60); listeners.scan.forEach((cb) => cb({ root_id: id, projects_found: Math.round((n * i) / 5) })); }
       r.last_scan_at = new Date().toISOString();
@@ -452,6 +482,11 @@ export function createMockBackend(): Backend {
     async updateMetadata(projectId, u: UpdateMetadata) {
       await delay(120);
       const p = find(projectId);
+      // tests read what a save carried: window.__mockUpdates
+      const w = window as unknown as { __mockUpdates?: Array<{ id: string; update: UpdateMetadata }> };
+      (w.__mockUpdates ??= []).push({ id: projectId, update: { ...u } });
+      // tests make a save fail (a project.yaml that does not parse): window.__mockFailUpdate = true
+      if ((window as unknown as { __mockFailUpdate?: boolean }).__mockFailUpdate) throw err('sidecar_invalid', 'project.yaml could not be parsed');
       // tests simulate an external editor: window.__mockTouchSidecar(id) bumps the stamp silently
       const touched = (window as unknown as { __mockTouched?: Set<string> }).__mockTouched;
       if (touched?.delete(projectId)) p.sidecar_stamp = { mtime_unix_nanos: String(Date.now() * 1e6 + 1), size: 999 };
@@ -467,6 +502,7 @@ export function createMockBackend(): Backend {
       if (u.tags) p.tags = [...new Set(u.tags.map((t) => t.trim().toLowerCase()).filter(Boolean))].sort();
       if (u.recommended_material !== undefined) p.material = u.recommended_material.trim() || null;
       if (u.supports_required !== undefined) p.supports_required = u.supports_required;
+      if (u.notes !== undefined) p.notes = u.notes.trim() || null;
       p.has_sidecar = true; p.sidecar = { state: 'ok' }; p.sidecar_stamp = { mtime_unix_nanos: String(Date.now() * 1e6), size: 300 + Math.floor(Math.random() * 100) }; p.modified = new Date().toISOString();
       listeners.proj.forEach((cb) => cb({ projectId }));
       return { ...p };

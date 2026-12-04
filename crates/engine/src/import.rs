@@ -349,14 +349,19 @@ fn extract_7z(archive: &Path, strip: Option<&str>, target: &Path) -> Result<u32>
                 return Ok(true);
             }
             let name = entry.name().replace('\\', "/");
-            if name.starts_with("__MACOSX/") || name.ends_with(".DS_Store") {
-                return Ok(true);
-            }
             let rel = match &strip {
                 Some(s) => name.strip_prefix(&format!("{s}/")).map(|r| r.to_string()).unwrap_or(name.clone()),
                 None => name.clone(),
             };
-            let Some(rel) = safe_relative(&rel) else { return Ok(true) };
+            let wanted = !(name.starts_with("__MACOSX/") || name.ends_with(".DS_Store"));
+            let Some(rel) = safe_relative(&rel).filter(|_| wanted) else {
+                // A solid archive is one stream, and the library hands out a window on it
+                // without moving past what the callback left unread. An entry that is
+                // skipped has to be read to its end, or the next file starts in the middle
+                // of this one: a checksum error, or wrong bytes where there is none (#119).
+                std::io::copy(r, &mut std::io::sink())?;
+                return Ok(true);
+            };
             let out = target.join(&rel);
             if let Some(parent) = out.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -714,10 +719,23 @@ fn build_packed(root: &Path, source: &Path, target: &Path, policy: ArchivePolicy
         ));
     }
     let entries = crate::packed::list_entries(source)?;
-    if !entries.iter().any(|e| is_model(&e.name)) {
+    let models: Vec<&crate::packed::PackedEntry> = entries.iter().filter(|e| is_model(&e.name)).collect();
+    if models.is_empty() {
         return Err(EngineError::NotAllowed(
             "the archive holds no model files, so no project was created".into(),
         ));
+    }
+    // A packed project is read from its archive. With no model this build can decode (LZMA
+    // or bzip2 from 7-Zip, a password) it would list models that cannot be viewed, get no
+    // preview and cannot be unpacked either (#118).
+    if let (Some(why), true) = (
+        models.iter().find_map(|e| e.unreadable.as_deref()),
+        models.iter().all(|e| e.unreadable.is_some()),
+    ) {
+        return Err(EngineError::NotAllowed(format!(
+            "none of the archive's {} model file(s) can be read here ({why}), so it cannot stay packed; extract it with another program and import the folder",
+            models.len()
+        )));
     }
     let staging = root.join(STAGING_DIR).join(target.file_name().unwrap_or_default());
     if staging.exists() {
@@ -1187,6 +1205,54 @@ mod tests {
         assert!(report.warnings[0].contains("archive was left in place"), "{:?}", report.warnings);
         assert!(root.join("Stuck/part.stl").is_file());
         assert!(src.join("Stuck.zip").is_file());
+    }
+
+    /// One solid block, the 7-Zip default: every file is a stretch of the same stream.
+    fn write_solid_7z(path: &Path, files: &[(&str, &[u8])]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut w = sevenz_rust2::ArchiveWriter::create(path).unwrap();
+        let entries = files.iter().map(|(name, _)| sevenz_rust2::ArchiveEntry::new_file(name)).collect();
+        let readers = files.iter().map(|(_, bytes)| std::io::Cursor::new(bytes.to_vec()).into()).collect();
+        w.push_archive_entries(entries, readers).unwrap();
+        w.finish().unwrap();
+    }
+
+    /// #119: entries the import skips sit in front of the models in the stream. Left unread,
+    /// the next file started in the middle of them.
+    #[test]
+    fn execute_extracts_a_solid_7z_with_skipped_entries_ahead_of_the_models() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        let root = t.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let part: Vec<u8> = b"solid part ".iter().cycle().take(5000).copied().collect();
+        write_solid_7z(
+            &src.join("Seven.7z"),
+            &[
+                ("Seven/.DS_Store", &[7u8; 3000]),
+                ("__MACOSX/Seven/._part.stl", &[9u8; 700]),
+                ("Seven/part.stl", &part),
+                ("Seven/sub/.DS_Store", &[7u8; 100]),
+                ("Seven/sub/notes.txt", b"print at 0.2 mm"),
+            ],
+        );
+        let req = ImportRequest {
+            root_id: "r".into(),
+            archive_policy: ArchivePolicy::Keep,
+            apply_hints: false,
+            fetch_pages: false,
+            items: vec![ImportRequestItem {
+                source: src.join("Seven.7z"),
+                action: ImportAction::Project,
+                name: "Seven".into(),
+            }],
+        };
+        let report = execute(&root, &req, &remover(), &ScanOptions::default(), |_| {}).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(std::fs::read(root.join("Seven/part.stl")).unwrap(), part);
+        assert_eq!(std::fs::read(root.join("Seven/sub/notes.txt")).unwrap(), b"print at 0.2 mm");
+        assert!(!root.join("Seven/.DS_Store").exists());
+        assert!(!root.join("__MACOSX").exists());
     }
 
     #[test]

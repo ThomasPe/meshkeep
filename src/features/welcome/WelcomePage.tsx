@@ -5,6 +5,14 @@ import { useLibraryActions } from '@/features/library/useLibraryActions';
 import { routeHref } from '@/lib/router';
 import keepDetail from '@/assets/brand/keep-detail.svg';
 
+/**
+ * One class list for the three action cards. A `<button>` centres its text by default and
+ * an `<a>` inherits the alignment, so the cards drifted apart when each spelled out its own
+ * classes (#182): the alignment is part of the card, not of the element.
+ */
+const ACTION_CARD =
+  'grid w-full grid-cols-[44px_minmax(0,1fr)_auto] items-center gap-3 rounded-2xl border-2 border-transparent bg-card p-4 text-left shadow-card hover:border-primary focus-visible:border-primary focus-visible:outline-none';
+
 export function WelcomePage({ onScanEnd }: { onScanEnd: (rootId: string) => void }) {
   const { t } = useTranslation();
   const { addRootViaPicker } = useLibraryActions(onScanEnd);
@@ -16,17 +24,17 @@ export function WelcomePage({ onScanEnd }: { onScanEnd: (rootId: string) => void
         <h1 className="text-3xl font-extrabold tracking-tight text-balance">{t('welcome.title')}</h1>
         <p className="max-w-[46ch] text-muted-foreground">{t('welcome.lead')}</p>
         <div className="mt-1 grid w-full gap-2.5 text-left">
-          <button type="button" data-testid="welcome-add-root" onClick={() => void addRootViaPicker()} className="grid w-full grid-cols-[44px_minmax(0,1fr)_auto] items-center gap-3 rounded-2xl border-2 border-transparent bg-card p-4 shadow-card hover:border-primary focus-visible:border-primary focus-visible:outline-none">
+          <button type="button" data-testid="welcome-add-root" onClick={() => void addRootViaPicker()} className={ACTION_CARD}>
             <span className="grid size-11 place-items-center rounded-xl bg-accent text-accent-foreground"><FolderOpen className="size-5" /></span>
             <span><b className="block text-sm">{t('welcome.addRoot')}</b><span className="text-xs font-semibold text-muted-foreground">{t('welcome.addRootHint')}</span></span>
             <ChevronRight className="size-4 text-muted-foreground" />
           </button>
-          <button type="button" data-testid="welcome-import" onClick={() => void pickImport()} className="grid w-full grid-cols-[44px_minmax(0,1fr)_auto] items-center gap-3 rounded-2xl border-2 border-transparent bg-card p-4 text-left shadow-card hover:border-primary focus-visible:border-primary focus-visible:outline-none">
+          <button type="button" data-testid="welcome-import" onClick={() => void pickImport()} className={ACTION_CARD}>
             <span className="grid size-11 place-items-center rounded-xl bg-accent text-accent-foreground"><Upload className="size-5" /></span>
             <span><b className="block text-sm">{t('welcome.import')}</b><span className="text-xs font-semibold text-muted-foreground">{t('welcome.importHint')}</span></span>
             <ChevronRight className="size-4 text-muted-foreground" />
           </button>
-          <a href={routeHref({ page: 'settings' })} className="grid w-full grid-cols-[44px_minmax(0,1fr)_auto] items-center gap-3 rounded-2xl border-2 border-transparent bg-card p-4 shadow-card hover:border-primary">
+          <a href={routeHref({ page: 'settings' })} data-testid="welcome-settings" className={ACTION_CARD}>
             <span className="grid size-11 place-items-center rounded-xl bg-accent text-accent-foreground"><Settings className="size-5" /></span>
             <span><b className="block text-sm">{t('welcome.settings')}</b><span className="text-xs font-semibold text-muted-foreground">{t('welcome.settingsHint')}</span></span>
             <ChevronRight className="size-4 text-muted-foreground" />

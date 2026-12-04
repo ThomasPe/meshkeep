@@ -12,6 +12,7 @@ import { Label } from '@/components/ui/label';
 import { reportError } from '@/lib/errors';
 import { formatBytes, formatDate } from '@/lib/format';
 import { commonPrefix, proposeName, stripPrefix } from '@/features/library/inboxNames';
+import { DeleteFileDialog } from '@/features/project/DeleteFileDialog';
 import { useDeleteInboxFile, useInbox, usePromoteInbox, usePromoteInboxEach, useRoots } from '@/lib/queries';
 import { navigate } from '@/lib/router';
 import { isAppError } from '@/lib/types';
@@ -30,6 +31,16 @@ export function InboxView({ rootId }: { rootId: string }) {
   const promote = usePromoteInbox();
   const promoteEach = usePromoteInboxEach();
   const del = useDeleteInboxFile();
+  // a file leaves the inbox only after the same question the files table asks (rule 8)
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const confirmDelete = () => {
+    if (deleting === null) return;
+    const name = deleting;
+    del.mutate({ rootId, name }, {
+      onSuccess: () => { setDeleting(null); setChecked((c) => c.filter((x) => x !== name)); toast.success(t('actions.fileDeleted', { name })); },
+      onError: (e) => { setDeleting(null); reportError(e); },
+    });
+  };
   // "one project per file": editable names, optional strip of the prefix most of them share
   const [each, setEach] = useState<Array<{ file: string; name: string }> | null>(null);
   const [strip, setStrip] = useState(false);
@@ -109,13 +120,15 @@ export function InboxView({ rootId }: { rootId: string }) {
                   <td className="px-3 py-2.5"><Badge variant={f.kind === 'model' ? 'accent' : 'default'}>{t(`project.fileRole.${f.kind}`)}</Badge></td>
                   <td className="px-3 py-2.5 text-right text-muted-foreground tabular">{formatBytes(f.size, i18n.language)}</td>
                   <td className="px-3 py-2.5 text-right text-muted-foreground tabular">{formatDate(f.modified, i18n.language)}</td>
-                  <td className="px-3 py-2.5 text-right"><Button size="icon-sm" variant="ghost" aria-label={`${t('actions.delete')} ${f.name}`} className="text-muted-foreground hover:text-destructive" onClick={(e) => { e.stopPropagation(); del.mutate({ rootId, name: f.name }, { onSuccess: () => toast.success(t('actions.fileDeleted', { name: f.name })), onError: reportError }); }}><Trash2 /></Button></td>
+                  <td className="px-3 py-2.5 text-right"><Button size="icon-sm" variant="ghost" aria-label={`${t('actions.delete')} ${f.name}`} className="text-muted-foreground hover:text-destructive" disabled={del.isPending} onClick={(e) => { e.stopPropagation(); setDeleting(f.name); }} data-testid="inbox-delete"><Trash2 /></Button></td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
+      <DeleteFileDialog name={deleting} body={t('actions.deleteInboxFileBody')} pending={del.isPending} onConfirm={confirmDelete} onCancel={() => setDeleting(null)} />
+
       <Dialog open={!!each} onOpenChange={(o) => !o && setEach(null)}>
         <DialogContent className="sm:max-w-[640px]" data-testid="promote-each-dialog">
           <form className="grid gap-4" onSubmit={(e) => { e.preventDefault(); confirmEach(); }}>

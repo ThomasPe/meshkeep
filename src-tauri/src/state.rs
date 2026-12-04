@@ -652,6 +652,31 @@ pub fn spawn_poll_loop(app: AppHandle) {
         .spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
             let state = app.state::<AppState>();
+            // A polled root that went offline is passed over by `poll_due`, and its status is
+            // otherwise read again only when the window asks for the roots. Its folder is asked
+            // here, without the engine lock (a share that is away can take long to say so);
+            // one that answers is online again, and due if its interval has passed.
+            let away = { state.engine.lock().unwrap().offline_polled_roots() };
+            let answering: Vec<String> = away
+                .into_iter()
+                .filter(|(_, folder)| std::fs::read_dir(folder).is_ok())
+                .map(|(id, _)| id)
+                .collect();
+            if !answering.is_empty() {
+                let back = { state.engine.lock().unwrap().recheck_offline_polled(&answering) };
+                match back {
+                    Ok(back) => {
+                        for root_id in back {
+                            log::info!("poll: root {root_id} is back");
+                            let _ = app.emit(
+                                "library://changed",
+                                serde_json::json!({ "rootId": root_id, "report": null, "reason": "poll" }),
+                            );
+                        }
+                    }
+                    Err(e) => log::warn!("poll: offline roots could not be looked at again: {e}"),
+                }
+            }
             let due = { state.engine.lock().unwrap().poll_due(time::OffsetDateTime::now_utc()) };
             for root_id in due {
                 log::debug!("poll: rescanning {root_id}");
@@ -663,7 +688,14 @@ pub fn spawn_poll_loop(app: AppHandle) {
                             serde_json::json!({ "rootId": root_id, "report": report, "reason": "poll" }),
                         );
                     }
-                    Err(e) => log::warn!("poll rescan of {root_id} failed: {e}"),
+                    Err(e) => {
+                        log::warn!("poll rescan of {root_id} failed: {e}");
+                        // the root may be offline now: the window reads the roots again
+                        let _ = app.emit(
+                            "library://changed",
+                            serde_json::json!({ "rootId": root_id, "report": null, "reason": "poll" }),
+                        );
+                    }
                 }
             }
         })

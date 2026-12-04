@@ -1143,6 +1143,31 @@ test('cut-off names show the full text on hover; inbox and folders are siblings'
   await expect(page.getByTestId('truncated-tooltip')).toHaveCount(0);
 });
 
+test('sidebar context menu: an offline root can be rescanned, which is how it comes back', async ({ page }) => {
+  const offline = page.locator('[data-testid="root-row"][data-key="r2"]');
+  await expect(offline.getByTestId('root-mode-dot')).toHaveAttribute('data-mode', 'offline');
+  await offline.click({ button: 'right' });
+  const menu = page.getByTestId('root-menu');
+  await expect(menu).toBeVisible();
+  // the folder cannot be shown while the root is away, but the user may ask whether it is back
+  await expect(menu.getByTestId('menu-reveal-folder')).toHaveAttribute('aria-disabled', 'true');
+  await expect(menu.getByTestId('menu-rescan')).not.toHaveAttribute('aria-disabled', 'true');
+  await menu.getByTestId('menu-rescan').click();
+  await expect(page.getByText('This library folder is offline right now.')).toBeVisible();
+});
+
+test('sidebar context menu: a root held offline over an empty folder comes back through Rescan', async ({ page }) => {
+  await page.evaluate(() => (window as unknown as { __mockHoldOffline: (rootId: string) => void }).__mockHoldOffline('r1'));
+  const root = page.locator('[data-testid="root-row"][data-key="r1"]');
+  await expect(root.getByTestId('root-mode-dot')).toHaveAttribute('data-mode', 'offline');
+  await root.click({ button: 'right' });
+  await page.getByTestId('root-menu').getByTestId('menu-rescan').click();
+  // the rescan is the user saying that the projects are gone: the root is online and empty
+  await expect(root.getByTestId('root-mode-dot')).toHaveAttribute('data-mode', 'watch');
+  await root.getByTestId('filter-root').click();
+  await expect(page.getByTestId('project-card')).toHaveCount(0);
+});
+
 test('sidebar context menus: root rescans or reveals, folders reveal in the file manager', async ({ page }) => {
   await page.getByTestId('root-row').first().click({ button: 'right' });
   await expect(page.getByTestId('root-menu')).toBeVisible();
@@ -1924,4 +1949,126 @@ test('a project folder moved outside the app: the folder is read again and the a
   await expect(page.getByTestId('result-count')).toHaveText('0');
   await page.getByRole('button', { name: 'clear search' }).click();
   await expect(page.getByTestId('result-count')).toHaveText(String(before - 1));
+});
+
+// ---- codebase review 2026-11-20 (#114, #120) and the welcome screen (#182) ----------------
+
+test('metadata form: a save carries the edited field only; notes and an unset supports value survive (#114)', async ({ page }) => {
+  const updates = () => page.evaluate(() => ((window as unknown as { __mockUpdates?: Array<{ update: Record<string, unknown> }> }).__mockUpdates ?? []).map((u) => Object.keys(u.update).sort()));
+  await page.getByTestId('project-card').filter({ hasText: 'Planetary Gearbox' }).dblclick();
+  await expect(page.getByTestId('project-page')).toBeVisible();
+  // the notes of project.yaml are in the form, not an empty field that is written back
+  await expect(page.getByTestId('field-notes')).toHaveValue('0.15 mm, 4 perimeters');
+  const status = page.getByTestId('autosave-status');
+  await page.getByTestId('field-title').fill('Planetary Gearbox 5:1');
+  await expect(status).toHaveAttribute('data-state', 'saved', { timeout: 5000 });
+  await expect(page.getByTestId('project-title')).toHaveText('Planetary Gearbox 5:1');
+  expect(await updates()).toEqual([['expected_stamp', 'force', 'title']]);
+  await expect(page.getByTestId('field-notes')).toHaveValue('0.15 mm, 4 perimeters');
+  // the notes themselves can still be edited, and that save names nothing else either
+  await page.getByTestId('field-notes').fill('0.2 mm, 3 perimeters');
+  await expect(status).toHaveAttribute('data-state', 'pending');
+  await expect(status).toHaveAttribute('data-state', 'saved', { timeout: 5000 });
+  expect((await updates())[1]).toEqual(['expected_stamp', 'force', 'notes']);
+  await expect(page.getByTestId('field-notes')).toHaveValue('0.2 mm, 3 perimeters');
+  // the project never said anything about supports, and the Inspector does not claim it did
+  await page.getByTestId('back').click();
+  await page.getByTestId('project-card').filter({ hasText: 'Planetary Gearbox 5:1' }).click();
+  await expect(page.getByTestId('inspector')).toContainText('Planetary Gearbox 5:1');
+  await expect(page.getByTestId('inspector')).not.toContainText(/supports/i);
+});
+
+test('metadata form: edits not yet saved survive a change of project.yaml on disk', async ({ page }) => {
+  const id = 'r1:Projects/Mechanical/Planetary Gearbox';
+  const updates = () => page.evaluate(() => ((window as unknown as { __mockUpdates?: Array<{ update: Record<string, unknown> }> }).__mockUpdates ?? []).map((u) => Object.keys(u.update).sort()));
+  await page.getByTestId('project-card').filter({ hasText: 'Planetary Gearbox' }).dblclick();
+  await expect(page.getByTestId('project-page')).toBeVisible();
+  await page.getByTestId('field-creator').fill('Typed Creator');
+  // another program writes the file before auto-save has sent the edit
+  await page.evaluate((pid) => (window as unknown as { __mockExternalEdit: (id: string, patch: Record<string, unknown>) => void }).__mockExternalEdit(pid, { title: 'Renamed outside', description: 'Written by another program' }), id);
+  // the fields the user did not touch follow the file, the one being edited keeps the edit
+  await expect(page.getByTestId('field-title')).toHaveValue('Renamed outside');
+  await expect(page.getByTestId('field-description')).toHaveValue('Written by another program');
+  await expect(page.getByTestId('field-creator')).toHaveValue('Typed Creator');
+  // and the edit is saved: its field only, against the new state of the file, without a conflict
+  await expect(page.getByTestId('autosave-status')).toHaveAttribute('data-state', 'saved', { timeout: 5000 });
+  expect(await updates()).toEqual([['creator', 'expected_stamp', 'force']]);
+  await expect(page.getByTestId('conflict-dialog')).toHaveCount(0);
+  await expect(page.getByTestId('project-title')).toHaveText('Renamed outside');
+  await expect(page.getByTestId('field-creator')).toHaveValue('Typed Creator');
+  // the notes field explains itself in the language of the window
+  await expect(page.getByTestId('field-notes')).toHaveAttribute('placeholder', /infill/);
+});
+
+test('metadata form: a save that fails is tried again twice, then waits for the user', async ({ page }) => {
+  const sends = () => page.evaluate(() => ((window as unknown as { __mockUpdates?: unknown[] }).__mockUpdates ?? []).length);
+  const failing = (on: boolean) => page.evaluate((v) => { (window as unknown as { __mockFailUpdate?: boolean }).__mockFailUpdate = v; }, on);
+  const status = page.getByTestId('autosave-status');
+  await page.getByTestId('project-card').filter({ hasText: 'Planetary Gearbox' }).dblclick();
+  await expect(page.getByTestId('project-page')).toBeVisible();
+  await failing(true);
+  await page.getByTestId('field-title').fill('Gearbox A');
+  await expect.poll(sends, { timeout: 5000 }).toBe(1);
+  // the form says that the change is not saved, not that it is about to be
+  await expect(status).toHaveAttribute('data-state', 'retrying');
+  await expect(status).toContainText('Not saved');
+  // two more tries, further apart, then it rests: no try every second
+  await expect.poll(sends, { timeout: 12000 }).toBe(3);
+  await expect(status).toHaveAttribute('data-state', 'failed');
+  await page.waitForTimeout(4500);
+  expect(await sends()).toBe(3);
+  await expect(status).toHaveAttribute('data-state', 'failed');
+  // "retry" is the user asking; it fails again and stays where it was
+  await page.getByTestId('autosave-retry').click();
+  await expect.poll(sends, { timeout: 5000 }).toBe(4);
+  await expect(status).toHaveAttribute('data-state', 'failed');
+  // an edit is a new state: tried, and tried again by itself once the file can be written
+  await page.getByTestId('field-title').fill('Gearbox B');
+  await expect.poll(sends, { timeout: 5000 }).toBe(5);
+  await expect(status).toHaveAttribute('data-state', 'retrying');
+  await failing(false);
+  await expect(status).toHaveAttribute('data-state', 'saved', { timeout: 8000 });
+  expect(await sends()).toBe(6);
+  await expect(page.getByTestId('project-title')).toHaveText('Gearbox B');
+  await expect(page.getByTestId('autosave-retry')).toHaveCount(0);
+});
+
+test('inbox: the trash icon asks before a file leaves the inbox (#120)', async ({ page }) => {
+  await page.getByTestId('filter-inbox').first().click();
+  const rows = page.getByTestId('inbox-row');
+  await expect(rows).toHaveCount(2);
+  await rows.filter({ hasText: 'reference.jpg' }).getByTestId('inbox-delete').click();
+  const dialog = page.getByTestId('delete-file-dialog');
+  await expect(dialog).toContainText('reference.jpg');
+  await expect(rows).toHaveCount(2);
+  await page.getByTestId('delete-file-cancel').click();
+  await expect(dialog).toHaveCount(0);
+  await expect(rows).toHaveCount(2);
+  await expect(page.getByTestId('inbox-count').first()).toHaveText('2');
+  // the icon does not tick its row on the way
+  await expect(page.getByTestId('inbox-promote')).toBeDisabled();
+  await rows.filter({ hasText: 'reference.jpg' }).getByTestId('inbox-delete').click();
+  await page.getByTestId('delete-file-confirm').click();
+  await expect(page.getByText('reference.jpg moved to trash')).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText('quick_download.stl');
+});
+
+test('first start: the three action cards align their text the same way (#182)', async ({ page }) => {
+  for (const lang of ['en', 'de']) {
+    await page.addInitScript((l) => localStorage.setItem('mm.lang', l), lang);
+    await page.goto('/?empty=1#/library');
+    await expect(page.getByTestId('welcome')).toBeVisible();
+    const aligns: string[] = [];
+    const lefts: number[] = [];
+    for (const id of ['welcome-add-root', 'welcome-import', 'welcome-settings']) {
+      const card = page.getByTestId(id);
+      aligns.push(await card.evaluate((el) => getComputedStyle(el).textAlign));
+      // where the words start, not where their box starts: a centred title has the same box
+      lefts.push(await card.locator('b').evaluate((el) => { const r = document.createRange(); r.selectNodeContents(el); return Math.round(r.getBoundingClientRect().left); }));
+    }
+    expect(aligns, lang).toEqual(['left', 'left', 'left']);
+    expect(new Set(lefts).size, `${lang}: ${lefts.join(', ')}`).toBe(1);
+  }
 });

@@ -201,18 +201,58 @@ impl Index {
 
     /// Replaces all rows of a root with the given projects, in one transaction.
     pub fn rebuild_root(&mut self, root_id: &str, projects: &[Project]) -> Result<()> {
+        self.rebuild_root_keeping(root_id, projects, |_| false).map(|_| ())
+    }
+
+    /// Like `rebuild_root` for a scan that could not read all of the root: a row the scan
+    /// did not return stays when `keep(rel_path)` says the scan could not see it. Returns
+    /// how many rows were kept that way.
+    pub fn rebuild_root_keeping(&mut self, root_id: &str, projects: &[Project], keep: impl Fn(&str) -> bool) -> Result<u32> {
         self.revision += 1;
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM projects_fts WHERE id IN (SELECT id FROM projects WHERE root_id = ?1)",
-            params![root_id],
-        )?;
-        tx.execute("DELETE FROM projects WHERE root_id = ?1", params![root_id])?;
+        let found: std::collections::HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, rel_path FROM projects WHERE root_id = ?1")?;
+            let rows = stmt.query_map(params![root_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let kept: Vec<&str> = rows
+            .iter()
+            .filter(|(id, rel_path)| !found.contains(id.as_str()) && keep(rel_path))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        // `projects_fts.id` has no index, so every statement on it reads the whole table:
+        // one statement for all rows, never one per project.
+        if kept.is_empty() {
+            tx.execute(
+                "DELETE FROM projects_fts WHERE id IN (SELECT id FROM projects WHERE root_id = ?1)",
+                params![root_id],
+            )?;
+            tx.execute("DELETE FROM projects WHERE root_id = ?1", params![root_id])?;
+        } else {
+            tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS scan_kept (id TEXT PRIMARY KEY); DELETE FROM scan_kept;")?;
+            {
+                let mut ins = tx.prepare("INSERT INTO scan_kept (id) VALUES (?1)")?;
+                for id in &kept {
+                    ins.execute(params![id])?;
+                }
+            }
+            tx.execute(
+                "DELETE FROM projects_fts WHERE id IN (SELECT id FROM projects WHERE root_id = ?1 AND id NOT IN (SELECT id FROM scan_kept))",
+                params![root_id],
+            )?;
+            tx.execute(
+                "DELETE FROM projects WHERE root_id = ?1 AND id NOT IN (SELECT id FROM scan_kept)",
+                params![root_id],
+            )?;
+            tx.execute("DELETE FROM scan_kept", [])?;
+        }
+        let kept = kept.len() as u32;
         for p in projects {
             Self::insert_project(&tx, p)?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(kept)
     }
 
     /// Inserts or replaces a single project (after a watcher event or a metadata edit).
@@ -241,7 +281,19 @@ impl Index {
             SidecarState::Ok => ("ok", None),
             SidecarState::Malformed(m) => ("malformed", Some(m.as_str())),
         };
-        let thumb = thumbs::choose_source(&p.files, p.thumbnail.as_deref());
+        // An entry of a packed archive that cannot be decoded is a file of the project, but
+        // no preview can come from it: the largest model being one would leave the project
+        // without a picture while a readable model sits next to it (#118).
+        let no_bytes = match p.packed.as_deref() {
+            Some(archive) => crate::packed::noted_unreadable(archive, &p.warnings),
+            None => Vec::new(),
+        };
+        let thumb = if no_bytes.is_empty() {
+            thumbs::choose_source(&p.files, p.thumbnail.as_deref())
+        } else {
+            let readable: Vec<FileEntry> = p.files.iter().filter(|f| !no_bytes.contains(&f.rel_path)).cloned().collect();
+            thumbs::choose_source(&readable, p.thumbnail.as_deref())
+        };
         tx.execute(
             "INSERT INTO projects (id, root_id, rel_path, title, creator, license, source_url, description, material, supports_required, thumbnail, total_bytes, file_count, model_count, modified, added, sidecar_state, sidecar_message, warnings, offline, favorite, slicer, thumb_source, thumb_kind, packed)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
@@ -362,6 +414,7 @@ impl Index {
                     tags: Vec::new(),
                     material: r.get(8)?,
                     supports_required: r.get::<_, Option<i32>>(9)?.map(|v| v != 0),
+                    notes: None,
                     thumbnail: r.get(10)?,
                     files: Vec::new(),
                     total_bytes: r.get::<_, i64>(11)? as u64,
@@ -402,6 +455,15 @@ impl Index {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(Some(p))
+    }
+
+    /// The warnings the index holds for a project; none for one it does not know.
+    pub fn warnings_of(&self, project_id: &str) -> Result<Vec<String>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT warnings FROM projects WHERE id = ?1", params![project_id], |r| r.get(0))
+            .optional()?;
+        Ok(raw.and_then(|w| serde_json::from_str(&w).ok()).unwrap_or_default())
     }
 
     /// What the index remembers of a packed archive: the archive's own size and modified
@@ -1024,6 +1086,7 @@ mod tests {
             tags: tags.iter().map(|s| s.to_string()).collect(),
             material: None,
             supports_required: None,
+            notes: None,
             thumbnail: None,
             files: files
                 .iter()
@@ -1149,6 +1212,61 @@ mod tests {
         assert_eq!(ix.count(None).unwrap().0, 1);
         ix.mark_root_offline("r1", true).unwrap();
         assert!(ix.list(&ListQuery::default(), None).unwrap()[0].offline);
+    }
+
+    /// #115: a scan that could not read all of a root replaces what it saw and keeps the rest.
+    #[test]
+    fn rebuild_root_keeping_spares_the_rows_the_scan_could_not_see() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ix = Index::open(&dir.path().join("index.db")).unwrap();
+        let p = |rel: &str, title: &str| proj(&format!("r1:{rel}"), rel, title, &[], &["m.stl"]);
+        ix.rebuild_root(
+            "r1",
+            &[p("Open", "Open"), p("Locked/A", "A"), p("Locked/B", "B"), p("Gone", "Gone")],
+        )
+        .unwrap();
+        let before = ix.revision();
+        let kept = ix
+            .rebuild_root_keeping("r1", &[p("Open", "Open, read again"), p("Locked/B", "B, read again")], |rel| {
+                rel.starts_with("Locked/")
+            })
+            .unwrap();
+        assert_eq!(kept, 1, "Locked/A; Locked/B was found and is replaced");
+        assert!(ix.revision() > before);
+        let mut titles: Vec<String> = ix.list(&ListQuery::default(), None).unwrap().into_iter().map(|s| s.title).collect();
+        titles.sort();
+        assert_eq!(titles, vec!["A", "B, read again", "Open, read again"]);
+        assert_eq!(
+            ix.project("r1:Locked/A").unwrap().unwrap().files.len(),
+            1,
+            "the kept row keeps its files"
+        );
+        assert_eq!(ix.warnings_of("r1:Locked/A").unwrap(), Vec::<String>::new());
+        assert_eq!(ix.warnings_of("r1:nope").unwrap(), Vec::<String>::new());
+        // the search table has one row per project again: the kept one, none of the removed
+        let search = |ix: &Index, text: &str| {
+            let q = ListQuery {
+                text: Some(text.to_string()),
+                ..Default::default()
+            };
+            ix.list(&q, None).unwrap().len()
+        };
+        assert_eq!(search(&ix, "Gone"), 0);
+        assert_eq!(search(&ix, "again"), 2);
+        let rows: i64 = ix.conn.query_row("SELECT COUNT(*) FROM projects_fts", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 3);
+        // the rows of another root are not touched by either way of deleting
+        let mut elsewhere = proj("x", "X", "Elsewhere", &[], &["m.stl"]);
+        elsewhere.id = Project::make_id("r2", "X");
+        elsewhere.root_id = "r2".into();
+        ix.rebuild_root("r2", &[elsewhere]).unwrap();
+        ix.rebuild_root_keeping("r1", &[], |rel| rel == "Open").unwrap();
+        assert_eq!(search(&ix, "Elsewhere"), 1);
+        assert_eq!(search(&ix, "again"), 1, "Open was kept, Locked/B is gone");
+        ix.rebuild_root("r1", &[]).unwrap();
+        assert_eq!(search(&ix, "Elsewhere"), 1);
+        let rows: i64 = ix.conn.query_row("SELECT COUNT(*) FROM projects_fts", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[test]

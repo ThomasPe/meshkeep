@@ -27,6 +27,36 @@ pub struct PackedEntry {
     pub name: String,
     /// Uncompressed size.
     pub size: u64,
+    /// Why this build cannot read the entry's bytes (a compression method it has no decoder
+    /// for, a password); `None` for an entry that can be read.
+    pub unreadable: Option<String>,
+}
+
+/// How a project warning about an entry that cannot be read starts. Listings are remembered
+/// while the archive is unchanged, and these warnings are carried over with them.
+pub const UNREADABLE_NOTE: &str = "packed archive entry cannot be read: ";
+
+impl PackedEntry {
+    /// The project warning for an entry that cannot be read. The reason stands in brackets
+    /// after the name and holds no " (" itself, which is how `noted_unreadable` finds the
+    /// name again.
+    pub fn unreadable_note(&self) -> Option<String> {
+        self.unreadable
+            .as_ref()
+            .map(|why| format!("{UNREADABLE_NOTE}{} ({why})", self.name))
+    }
+}
+
+/// The project files (`<archive rel>/<entry>`) a project's warnings name as entries that
+/// cannot be read. The warnings are what the index keeps of that fact while a listing is
+/// remembered, so this is how code that only has the project knows which of its files have
+/// no bytes to offer: a preview cannot be made from one.
+pub fn noted_unreadable(archive_rel: &str, warnings: &[String]) -> Vec<String> {
+    warnings
+        .iter()
+        .filter_map(|w| w.strip_prefix(UNREADABLE_NOTE))
+        .filter_map(|rest| rest.rsplit_once(" (").map(|(name, _)| format!("{archive_rel}/{name}")))
+        .collect()
 }
 
 fn zip_err(path: &Path) -> impl FnOnce(zip::result::ZipError) -> EngineError + '_ {
@@ -56,11 +86,17 @@ fn junk(name: &str) -> bool {
 }
 
 /// The archive's file entries (no directories, no macOS/Windows droppings, no unsafe paths).
+///
+/// Read from the archive's directory alone. Opening each entry builds its decoder, which
+/// fails for what this build cannot decode (Deflate64 from Windows Explorer, LZMA, bzip2 or
+/// zstd from 7-Zip, a password): those entries used to drop out of the listing without a
+/// word, and unpacking then sent the archive, their only copy, to the trash (#118). They
+/// are listed and marked instead.
 pub fn list_entries(archive: &Path) -> Result<Vec<PackedEntry>> {
-    let mut zip = open(archive)?;
+    let zip = open(archive)?;
     let mut out = Vec::new();
     for i in 0..zip.len() {
-        let Ok(entry) = zip.by_index(i) else { continue };
+        let entry = zip.by_index_data(i).map_err(zip_err(archive))?;
         if entry.is_dir() {
             continue;
         }
@@ -70,7 +106,18 @@ pub fn list_entries(archive: &Path) -> Result<Vec<PackedEntry>> {
         if junk(&name) || !safe_name(&name) {
             continue;
         }
-        out.push(PackedEntry { name, size: entry.size() });
+        let unreadable = if entry.encrypted() {
+            Some("password-protected".to_string())
+        } else if !zip::SUPPORTED_COMPRESSION_METHODS.contains(&entry.compression()) {
+            Some(format!("compression method {} is not supported", entry.compression()))
+        } else {
+            None
+        };
+        out.push(PackedEntry {
+            name,
+            size: entry.size(),
+            unreadable,
+        });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out.dedup_by(|a, b| a.name == b.name);
@@ -361,6 +408,32 @@ mod tests {
     fn write(p: &Path, bytes: &[u8]) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, bytes).unwrap();
+    }
+
+    /// The warning about an entry that cannot be read names the entry, and the name is
+    /// found again whatever it holds, brackets included.
+    #[test]
+    fn unreadable_notes_name_their_files_again() {
+        let entry = |name: &str, why: Option<&str>| PackedEntry {
+            name: name.to_string(),
+            size: 1,
+            unreadable: why.map(str::to_string),
+        };
+        // how the zip reader prints a method it has no name for: a bracket, but no " ("
+        let method = "compression method Unsupported(12) is not supported";
+        let entries = [
+            entry("files/big (v2).stl", Some(method)),
+            entry("locked.stl", Some("password-protected")),
+            entry("fine (1).stl", None),
+        ];
+        let mut warnings: Vec<String> = entries.iter().filter_map(|e| e.unreadable_note()).collect();
+        warnings.push("packed archive Kit.zip is missing".to_string());
+        warnings.push("nested project.yaml ignored: a (b)/project.yaml".to_string());
+        assert_eq!(
+            noted_unreadable("Kit.zip", &warnings),
+            vec!["Kit.zip/files/big (v2).stl", "Kit.zip/locked.stl"]
+        );
+        assert!(noted_unreadable("Kit.zip", &[]).is_empty());
     }
 
     #[test]

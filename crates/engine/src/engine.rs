@@ -1040,11 +1040,52 @@ impl Engine {
     // ---- roots -------------------------------------------------------------------------
 
     pub fn roots(&mut self) -> Result<Vec<LibraryRoot>> {
-        self.roots.refresh_status()?;
+        // A root that was set offline because its folder turned up empty while the index
+        // holds projects for it (a mount point without its share) stays offline while that
+        // is so. The folder can be listed, but that is not the library being back; a rescan
+        // by the user, or the folder holding something again, is.
+        let index = &self.index;
+        self.roots.refresh_status(|r| holds_offline(index, r))?;
         for r in self.roots.list().to_vec() {
             self.index.mark_root_offline(&r.id, r.status == RootStatus::Offline)?;
         }
         Ok(self.roots.list().to_vec())
+    }
+
+    /// The polled roots that are offline, with their folders. `poll_due` passes over an
+    /// offline root, and nothing else looks at it again while the window does not ask for
+    /// the roots: the poll timer asks these folders itself (without the engine, a share that
+    /// is away can take long to say so) and reports the ones that answer to
+    /// `recheck_offline_polled`.
+    pub fn offline_polled_roots(&self) -> Vec<(String, PathBuf)> {
+        self.roots
+            .list()
+            .iter()
+            .filter(|r| r.mode == SyncMode::Poll && r.status == RootStatus::Offline)
+            .map(|r| (r.id.clone(), r.path.clone()))
+            .collect()
+    }
+
+    /// Reads the status of the given roots again, as far as they are polled and offline, and
+    /// returns the ones that are online now; their projects lose the offline mark and the
+    /// next `poll_due` names them when their interval has passed. A root that is held offline
+    /// (an empty folder where projects are known) stays offline here as in `roots`.
+    pub fn recheck_offline_polled(&mut self, ids: &[String]) -> Result<Vec<String>> {
+        let asked = |r: &LibraryRoot| r.mode == SyncMode::Poll && r.status == RootStatus::Offline && ids.contains(&r.id);
+        let away: Vec<String> = self.roots.list().iter().filter(|r| asked(r)).map(|r| r.id.clone()).collect();
+        if away.is_empty() {
+            return Ok(Vec::new());
+        }
+        let index = &self.index;
+        self.roots.refresh_status_of(asked, |r| holds_offline(index, r))?;
+        let mut back = Vec::new();
+        for id in away {
+            if self.roots.get(&id).is_some_and(|r| r.status == RootStatus::Online) {
+                self.index.mark_root_offline(&id, false)?;
+                back.push(id);
+            }
+        }
+        Ok(back)
     }
 
     pub fn root(&self, id: &str) -> Result<LibraryRoot> {
@@ -1198,6 +1239,37 @@ impl Engine {
             );
             return Err(self.keep_offline(id, root.path.clone(), message));
         }
+        // A folder that may still be a download bundle (its `files/` could not be listed)
+        // keeps the project the index has there, and with it what lies below: a folder
+        // inside that looks like a project of its own while `files/` is out of reach is one
+        // of that project's folders, not a second project over the same files.
+        let held: Vec<String> = outcome
+            .undecided
+            .iter()
+            .filter(|rel| matches!(self.index.project(&Project::make_id(id, rel)), Ok(Some(_))))
+            .cloned()
+            .collect();
+        if !held.is_empty() {
+            // what the walk counted for a project that is not written does not count
+            let mut left_out = 0;
+            outcome.projects.retain(|p| {
+                let below = held.iter().any(|h| lies_below(&p.rel_path, h));
+                if below {
+                    left_out += p.files.len() as u32;
+                }
+                !below
+            });
+            outcome.files = outcome.files.saturating_sub(left_out);
+        }
+        // A project that was found but read in part keeps what the index knows of the rest.
+        if !outcome.unread.is_empty() || !outcome.sidecars_unread.is_empty() {
+            let mut projects = std::mem::take(&mut outcome.projects);
+            for p in &mut projects {
+                let carried = self.carry_over_unread(p, &outcome, &[])?;
+                outcome.files += carried;
+            }
+            outcome.projects = projects;
+        }
         for p in &mut outcome.projects {
             p.favorite = self.collections.is_favorite(&p.id);
         }
@@ -1215,7 +1287,20 @@ impl Engine {
             packed_notes.extend(p.warnings[warnings_before..].iter().map(|w| format!("{}: {w}", p.rel_path)));
         }
         outcome.warnings.extend(packed_notes);
-        self.index.rebuild_root(id, &outcome.projects)?;
+        // What the walk could not read is not gone (rule 3): the rows below a folder whose
+        // listing failed stay as they are, everything else is replaced (#115). A row below a
+        // project this scan found is not one of them: that folder is the found project's
+        // now (a model was put next to it), and two rows over the same files would break
+        // the rule that projects do not nest.
+        let kept = self.index.rebuild_root_keeping(id, &outcome.projects, |rel| {
+            (outcome.left_unread(rel) || held.iter().any(|h| h == rel)) && !outcome.projects.iter().any(|p| lies_below(rel, &p.rel_path))
+        })?;
+        if kept > 0 {
+            tracing::warn!("scan of {id}: {kept} project(s) kept, their folders could not be read");
+            outcome
+                .warnings
+                .push(format!("{kept} project(s) kept as they were: their folders could not be read"));
+        }
         let summary = ScanSummary {
             projects: outcome.projects.len() as u32,
             files: outcome.files,
@@ -1241,6 +1326,74 @@ impl Engine {
             warnings: outcome.warnings,
             millis: started.elapsed().as_millis(),
         })
+    }
+
+    /// What a read could not see of a project it did find is not gone (rule 3, #115): the
+    /// files at or below a path that could not be read, and the metadata of a `project.yaml`
+    /// that could not be opened, are taken from the index row as it was. The row would
+    /// otherwise be replaced by the part that was readable. Returns how many files were
+    /// carried over.
+    ///
+    /// `gone` names files (relative to the project) the app itself has just taken out of the
+    /// folder, by a delete or a move: those are not carried over even where the read could
+    /// not see them, since the app knows they are gone.
+    fn carry_over_unread(&self, p: &mut Project, out: &scan::ScanOutcome, gone: &[String]) -> Result<u32> {
+        if out.read_in_full(&p.rel_path) {
+            return Ok(0);
+        }
+        let Some(old) = self.index.project(&p.id)? else {
+            return Ok(0);
+        };
+        let sidecar_unread = out.sidecars_unread.iter().any(|rel| rel == &p.rel_path);
+        if sidecar_unread {
+            // the state stays "could not be read": that is what is true of the file now
+            p.title = old.title;
+            p.creator = old.creator;
+            p.license = old.license;
+            p.source_url = old.source_url;
+            p.description = old.description;
+            p.tags = old.tags;
+            p.material = old.material;
+            p.supports_required = old.supports_required;
+            p.thumbnail = old.thumbnail;
+            p.packed = old.packed;
+            p.warnings
+                .push("title, tags and the other fields are shown as they were read last".to_string());
+        }
+        let prefix = if p.rel_path.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", p.rel_path)
+        };
+        // the entries of a packed archive are added from the archive, not carried over
+        let in_archive = p.packed.as_ref().map(|rel| format!("{rel}/"));
+        // the saved preview is indexed through the sidecar that names it
+        let preview = p.thumbnail.as_deref().map(|t| t.trim().trim_start_matches("./").to_string());
+        let mut carried = 0;
+        for f in old.files {
+            // only what the read of this project missed: an error elsewhere in the root does
+            // not bring back a file this project's own listing no longer shows
+            let unread = out.left_unread_in(&p.rel_path, &format!("{prefix}{}", f.rel_path))
+                || (sidecar_unread && preview.as_deref() == Some(f.rel_path.as_str()));
+            let entry = in_archive.as_deref().is_some_and(|a| f.rel_path.starts_with(a));
+            if !unread || entry || gone.contains(&f.rel_path) || p.files.iter().any(|n| n.rel_path == f.rel_path) {
+                continue;
+            }
+            p.total_bytes += f.size;
+            p.modified = p.modified.max(f.modified);
+            p.files.push(f);
+            carried += 1;
+        }
+        if carried > 0 {
+            p.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            p.model_count = p.files.iter().filter(|f| f.kind == FileKind::Model).count() as u32;
+            if p.slicer.is_none() {
+                p.slicer = p.files.iter().find_map(|f| f.slicer.clone());
+            }
+            p.warnings
+                .push(format!("{carried} file(s) could not be read and are listed as they were seen last"));
+        }
+        Ok(carried)
     }
 
     /// Roots to read again when the app starts (LIB-3). A watcher only sees what happens
@@ -1371,8 +1524,9 @@ impl Engine {
             .project(id)?
             .ok_or_else(|| EngineError::ProjectNotFound(id.to_string()))?;
         if !p.offline {
-            if let Ok(Some((_, stamp))) = sidecar::read(&self.project_dir(&p)?) {
+            if let Ok(Some((sc, stamp))) = sidecar::read(&self.project_dir(&p)?) {
                 p.sidecar_stamp = Some(stamp);
+                p.notes = sc.printing.notes;
             }
         }
         Ok(p)
@@ -1528,16 +1682,26 @@ impl Engine {
             .filter(|(size, modified, entries)| {
                 *size == archive.size && *modified == Index::stamp(&archive.modified) && !entries.is_empty()
             });
-        let entries = match cached {
-            Some((_, _, entries)) => entries,
+        let (entries, unreadable) = match cached {
+            // the listing is remembered, and with it what it said about entries that cannot
+            // be read: the archive is unchanged, so they still cannot
+            Some((_, _, entries)) => {
+                let mut notes = self.index.warnings_of(&p.id).unwrap_or_default();
+                notes.retain(|w| w.starts_with(packed::UNREADABLE_NOTE));
+                (entries, notes)
+            }
             None => match packed::list_entries(&dir.join(&rel)) {
-                Ok(list) => packed::as_files(&rel, archive.modified, &list),
+                Ok(list) => (
+                    packed::as_files(&rel, archive.modified, &list),
+                    list.iter().filter_map(|e| e.unreadable_note()).collect(),
+                ),
                 Err(e) => {
                     p.warnings.push(format!("packed archive {rel} could not be read: {e}"));
                     return;
                 }
             },
         };
+        p.warnings.extend(unreadable);
         p.files.extend(entries);
         p.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         p.files.dedup_by(|a, b| a.rel_path == b.rel_path);
@@ -2154,13 +2318,33 @@ impl Engine {
         Ok(report)
     }
 
+    /// Whether `dir` is a project after files left it or arrived in it. Where the boundary
+    /// rule cannot tell (the folder or a `files/` in it could not be listed), what the index
+    /// holds there stays: "could not be read" is not "gone" (rule 3), and taking it for that
+    /// here would drop the project together with its favorite and collection entries.
+    fn stays_project(&self, root_path: &Path, dir: &Path, indexed: bool) -> Result<bool> {
+        let ignore = IgnoreMatcher::new(&self.scan_opts.ignore)?;
+        Ok(match scan::project_boundary(dir, &ignore, root_path, &self.scan_opts) {
+            Ok(scan::Boundary::Project) => true,
+            Ok(scan::Boundary::NotProject) => false,
+            Ok(scan::Boundary::Undecided) | Err(_) => indexed,
+        })
+    }
+
     /// Re-reads one project directory and refreshes its index row.
     fn reindex_dir(&mut self, root_id: &str, dir: &Path) -> Result<Project> {
+        self.reindex_dir_after(root_id, dir, &[])
+    }
+
+    /// `reindex_dir` after the app took the files `gone` (relative to the project) out of the
+    /// folder: if the folder cannot be read just then, they are not listed "as seen last".
+    fn reindex_dir_after(&mut self, root_id: &str, dir: &Path, gone: &[String]) -> Result<Project> {
         let root = self.root(root_id)?;
         let ignore = IgnoreMatcher::new(&self.scan_opts.ignore)?;
         let mut out = scan::ScanOutcome::default();
         let mut fresh = scan::read_project(&root.id, &root.path, dir, &ignore, &mut out)?;
         fresh.favorite = self.collections.is_favorite(&fresh.id);
+        self.carry_over_unread(&mut fresh, &out, gone)?;
         self.expand_packed(&mut fresh, dir);
         self.index.upsert_project(&fresh)?;
         fresh.sidecar_stamp = sidecar::read(dir).ok().flatten().map(|(_, s)| s);
@@ -2187,16 +2371,21 @@ impl Engine {
         if old_name == new_name {
             return self.get_project(project_id);
         }
+        let new_rel = match current.rel_path.rsplit_once('/') {
+            Some((parent_rel, _)) => format!("{parent_rel}/{new_name}"),
+            None => new_name.clone(),
+        };
+        // `_Originals` or the import's staging folder directly below the root: the scanner
+        // skips them, so the project would disappear at the next scan (#121)
+        if reserved_rel(&new_rel) {
+            return Err(EngineError::NotAllowed(format!("{new_name} is reserved")));
+        }
         let case_only = old_name.eq_ignore_ascii_case(&new_name);
         if new_dir.exists() && !case_only {
             return Err(EngineError::AlreadyExists(new_name));
         }
         std::fs::rename(&old_dir, &new_dir).map_err(crate::error::io_err(&old_dir))?;
 
-        let new_rel = match current.rel_path.rsplit_once('/') {
-            Some((parent_rel, _)) => format!("{parent_rel}/{new_name}"),
-            None => new_name.clone(),
-        };
         let new_id = Project::make_id(&current.root_id, &new_rel);
         self.collections.rename(project_id, &new_id)?;
         self.index.rename_thumb(project_id, &new_id)?;
@@ -2528,19 +2717,17 @@ impl Engine {
     pub fn move_projects(&mut self, project_ids: &[String], dest_root: &str, dest_rel: &str) -> Result<MoveReport> {
         let root = self.root(dest_root)?;
         let dest_rel = dest_rel.trim_matches('/').to_string();
-        let rel_path = Path::new(&dest_rel);
-        if rel_path.components().any(|c| !matches!(c, Component::Normal(_))) {
+        if Path::new(&dest_rel).components().any(|c| !matches!(c, Component::Normal(_))) {
             return Err(EngineError::NotAllowed(format!("path escapes the root: {dest_rel}")));
         }
         for seg in dest_rel.split('/').filter(|s| !s.is_empty()) {
             validate_dir_name(seg)?;
         }
-        if dest_rel
-            .split('/')
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case(import::INBOX_DIR))
-            || dest_rel.split('/').any(|s| scan::APP_DIRS.contains(&s))
-        {
+        // As in `move_files`: the checks below compare with the index, which spells paths as
+        // the disk does. `gridfinity/bins` is the project `Gridfinity/Bins` where case does
+        // not tell names apart, and a project moved "next to it" would land inside it.
+        let dest_rel = on_disk_rel(&root.path, &dest_rel);
+        if reserved_rel(&dest_rel) {
             return Err(EngineError::NotAllowed(format!("{dest_rel} is reserved")));
         }
         if root.status == RootStatus::Offline {
@@ -2564,7 +2751,7 @@ impl Engine {
         let dest_dir = if dest_rel.is_empty() {
             root.path.clone()
         } else {
-            root.path.join(rel_path)
+            root.path.join(&dest_rel)
         };
         std::fs::create_dir_all(&dest_dir).map_err(crate::error::io_err(&dest_dir))?;
 
@@ -2599,6 +2786,16 @@ impl Engine {
             if dest_rel == current.rel_path || dest_rel.starts_with(&format!("{}/", current.rel_path)) {
                 return Err(EngineError::NotAllowed("a project cannot be moved into itself".into()));
             }
+        }
+        // a project that is called like one of the app's own folders cannot land where the
+        // scanner takes that name for the app's (`Parts/_Originals` moved to the root)
+        let new_rel = if dest_rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{dest_rel}/{name}")
+        };
+        if reserved_rel(&new_rel) {
+            return Err(EngineError::NotAllowed(format!("{new_rel} is reserved")));
         }
         let new_dir = dest_dir.join(&name);
         if new_dir.exists() {
@@ -2692,9 +2889,15 @@ impl Engine {
         for seg in dest_rel.split('/') {
             validate_dir_name(seg)?;
         }
-        if dest_rel
-            .split('/')
-            .any(|s| scan::APP_DIRS.contains(&s) || import::SPECIAL_DIRS.iter().any(|r| r.eq_ignore_ascii_case(s)))
+        // The checks below compare with the paths the index holds, which are spelled as the
+        // disk spells them. Where upper and lower case are one name to the file system,
+        // `gridfinity` is the folder `Gridfinity`, and has to be told so before it passes
+        // for a new folder next to the projects in it (#121).
+        let dest_rel = on_disk_rel(&root.path, &dest_rel);
+        if reserved_rel(&dest_rel)
+            || dest_rel
+                .split('/')
+                .any(|s| import::SPECIAL_DIRS.iter().any(|r| r.eq_ignore_ascii_case(s)))
         {
             return Err(EngineError::NotAllowed(format!("{dest_rel} is reserved")));
         }
@@ -2715,10 +2918,21 @@ impl Engine {
         {
             return Err(EngineError::NotAllowed(format!("{dest_rel}: lies inside another project")));
         }
+        // Nor a folder above projects: a model file directly in it makes that folder a
+        // project, and the scanner then takes everything below for its files. The projects
+        // there would be gone from the library, their sidecars "nested, ignored" (#121).
+        let above = format!("{dest_rel}/");
+        if let Some(below) = in_dest_root.iter().find(|p| p.rel_path.starts_with(&above)) {
+            return Err(EngineError::NotAllowed(format!(
+                "{dest_rel}: holds other projects ({}); files go into a project or a new folder",
+                below.rel_path
+            )));
+        }
         let dest_dir = root.path.join(&dest_rel);
         std::fs::create_dir_all(&dest_dir).map_err(crate::error::io_err(&dest_dir))?;
         let src_dir = self.project_dir(&current)?;
         let mut report = MoveFilesReport::default();
+        let mut left: Vec<String> = Vec::new();
         for rel in rels {
             let outcome = (|| -> Result<String> {
                 if Path::new(rel)
@@ -2749,7 +2963,10 @@ impl Engine {
                 Ok(name)
             })();
             match outcome {
-                Ok(name) => report.moved.push(name),
+                Ok(name) => {
+                    report.moved.push(name);
+                    left.push(rel.clone());
+                }
                 Err(e) => report.failed.push(BatchFailure {
                     project_id: rel.clone(),
                     message: e.to_string(),
@@ -2761,13 +2978,13 @@ impl Engine {
             report.source = Some(current);
             return Ok(report);
         }
-        let ignore = IgnoreMatcher::new(&self.scan_opts.ignore)?;
-        if scan::is_project_dir(&dest_dir, &ignore, &root.path, &self.scan_opts) {
+        let dest_indexed = self.index.project(&Project::make_id(&dest.root_id, &dest_rel))?.is_some();
+        if self.stays_project(&root.path, &dest_dir, dest_indexed)? {
             report.dest = Some(self.reindex_dir(&dest.root_id, &dest_dir)?);
         }
         let src_root = self.root(&current.root_id)?;
-        if scan::is_project_dir(&src_dir, &ignore, &src_root.path, &self.scan_opts) {
-            report.source = Some(self.reindex_dir(&current.root_id, &src_dir)?);
+        if self.stays_project(&src_root.path, &src_dir, true)? {
+            report.source = Some(self.reindex_dir_after(&current.root_id, &src_dir, &left)?);
         } else {
             self.collections.forget(project_id)?;
             self.index.remove_project(project_id)?;
@@ -2849,13 +3066,9 @@ impl Engine {
             source: e,
         })?;
         let dir = self.project_dir(&current)?;
-        let still_project = {
-            let ignore = IgnoreMatcher::new(&self.scan_opts.ignore)?;
-            let root = self.root(&current.root_id)?;
-            scan::is_project_dir(&dir, &ignore, &root.path, &self.scan_opts)
-        };
-        if still_project {
-            Ok(Some(self.reindex_dir(&current.root_id, &dir)?))
+        let root_path = self.root(&current.root_id)?.path;
+        if self.stays_project(&root_path, &dir, true)? {
+            Ok(Some(self.reindex_dir_after(&current.root_id, &dir, &[rel.to_string()])?))
         } else {
             self.collections.forget(project_id)?;
             self.index.remove_project(project_id)?;
@@ -2966,10 +3179,22 @@ impl Engine {
             packed::strip_prefix(&archive, &all)
         };
         // the project's own project.yaml wins over one inside the archive
-        let entries: Vec<packed::PackedEntry> = packed::list_entries(&archive)?
+        let (entries, unreadable): (Vec<packed::PackedEntry>, Vec<packed::PackedEntry>) = packed::list_entries(&archive)?
             .into_iter()
             .filter(|e| packed::unpacked_rel(&e.name, strip.as_deref()) != crate::model::SIDECAR_FILE_NAME)
-            .collect();
+            .partition(|e| e.unreadable.is_none());
+        // What this build cannot decode stays in the archive, and so the archive stays in the
+        // project whatever was asked: it is the only copy of those files (#118).
+        let keep_archive = keep_archive || !unreadable.is_empty();
+        // Nothing that can be unpacked: dropping `packed:` would leave a project without its
+        // files in the listing and with no way to try again. It stays packed as it is.
+        if entries.is_empty() && !unreadable.is_empty() {
+            return Err(EngineError::NotAllowed(format!(
+                "{archive_rel}: none of its {} file(s) can be unpacked here ({}); open the archive with another program",
+                unreadable.len(),
+                unreadable[0].unreadable.as_deref().unwrap_or("unreadable"),
+            )));
+        }
         for e in &entries {
             let rel = packed::unpacked_rel(&e.name, strip.as_deref());
             if dir.join(&rel).exists() {
@@ -3027,6 +3252,15 @@ impl Engine {
             return Err(e);
         }
         let mut notes = Vec::new();
+        if !unreadable.is_empty() {
+            let names: Vec<&str> = unreadable.iter().take(5).map(|e| e.name.as_str()).collect();
+            let more = if unreadable.len() > names.len() { ", ..." } else { "" };
+            notes.push(format!(
+                "{archive_rel}: {} file(s) could not be unpacked ({}{more}); the archive was kept, open it with another program for those",
+                unreadable.len(),
+                names.join(", "),
+            ));
+        }
         if !keep_archive {
             if let Err(e) = (self.deleter)(&archive) {
                 notes.push(format!("{archive_rel}: unpacked, but the archive could not be removed: {e}"));
@@ -3139,6 +3373,64 @@ fn move_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::remove_dir_all(src)
 }
 
+/// `rel` lies below the folder `dir` (both relative to a root); an empty `dir` is the root.
+fn lies_below(rel: &str, dir: &str) -> bool {
+    if dir.is_empty() {
+        return !rel.is_empty();
+    }
+    rel.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// `rel` (relative to `root`, `/` separators) spelled as the file system spells it, as far
+/// as it exists: on a file system that takes `gridfinity` for `Gridfinity`, the name on disk
+/// is returned. Segments that do not exist yet stay as they were given.
+fn on_disk_rel(root: &Path, rel: &str) -> String {
+    let mut dir = root.to_path_buf();
+    let mut out: Vec<String> = Vec::new();
+    let mut segments = rel.split('/');
+    for seg in segments.by_ref() {
+        if dir.join(seg).symlink_metadata().is_err() {
+            out.push(seg.to_string());
+            break;
+        }
+        let name = spelling_in(&dir, seg);
+        dir.push(&name);
+        out.push(name);
+    }
+    out.extend(segments.map(str::to_string));
+    out.join("/")
+}
+
+/// The name under which `dir` lists the existing entry `name`: `name` itself when the
+/// listing has it, otherwise the one entry that differs from it in case only.
+fn spelling_in(dir: &Path, name: &str) -> String {
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    if names.iter().any(|n| n == name) {
+        return name.to_string();
+    }
+    let lower = name.to_lowercase();
+    let mut same = names.into_iter().filter(|n| n.to_lowercase() == lower);
+    match (same.next(), same.next()) {
+        (Some(only), None) => only,
+        _ => name.to_string(),
+    }
+}
+
+/// Whether a path below a root (`/` separators) is one of the app's own folders or lies in
+/// one: `_Inbox`, `_Originals` and the import's staging folder directly below the root (the
+/// scanner skips them, so a project put there is gone from the library, and the staging
+/// folder is emptied by the next import of the same name), `.cache` and `.meshkeep` at any
+/// depth. Names compare without case: on Windows and macOS `_originals` is the same folder.
+fn reserved_rel(rel: &str) -> bool {
+    let special = rel
+        .split('/')
+        .next()
+        .is_some_and(|first| import::SPECIAL_DIRS.iter().any(|s| s.eq_ignore_ascii_case(first)));
+    special || rel.split('/').any(|seg| scan::APP_DIRS.iter().any(|d| d.eq_ignore_ascii_case(seg)))
+}
+
 pub(crate) fn validate_dir_name(name: &str) -> Result<String> {
     let n = name.trim();
     if n.is_empty() {
@@ -3207,6 +3499,12 @@ fn located_at(packed: Option<&str>, dir: &Path, rel: &str) -> Located {
     Located::Disk(dir.join(rel))
 }
 
+/// Whether an offline root whose folder can be listed stays offline all the same: the folder
+/// is empty and the index holds projects for it (a mount point without its share).
+fn holds_offline(index: &Index, r: &LibraryRoot) -> bool {
+    dir_is_empty(&r.path) && index.count(Some(&r.id)).map(|c| c.0 > 0).unwrap_or(false)
+}
+
 /// True for a folder without a single entry (and for one that cannot be listed).
 fn dir_is_empty(dir: &Path) -> bool {
     std::fs::read_dir(dir).map(|mut entries| entries.next().is_none()).unwrap_or(true)
@@ -3246,7 +3544,51 @@ fn current_stamp(dir: &Path) -> Option<SidecarStamp> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_dir_name;
+    use super::{validate_dir_name, Engine};
+    use crate::model::{ListQuery, SyncMode};
+    use std::path::Path;
+
+    fn touch(p: &Path) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"solid x").unwrap();
+    }
+
+    /// #115: an error that named no folder (a listing that broke off somewhere in the root)
+    /// keeps every project row, since any of them may lie where it happened. It does not
+    /// bring back files: a project that was found was read by itself, and what its listing
+    /// no longer shows is gone.
+    #[test]
+    fn an_error_that_names_no_folder_keeps_projects_but_not_the_files_of_those_it_read() {
+        let data = tempfile::tempdir().unwrap();
+        let lib = tempfile::tempdir().unwrap();
+        touch(&lib.path().join("Vase/vase.stl"));
+        touch(&lib.path().join("Vase/lid.stl"));
+        touch(&lib.path().join("Gone/g.stl"));
+        let mut engine = Engine::open(data.path()).unwrap();
+        let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+        engine.scan_root(&root.id, |_| {}).unwrap();
+
+        std::fs::rename(lib.path().join("Vase/vase.stl"), lib.path().join("Vase/vase_v2.stl")).unwrap();
+        std::fs::remove_file(lib.path().join("Vase/lid.stl")).unwrap();
+        std::fs::remove_dir_all(lib.path().join("Gone")).unwrap();
+        let job = engine.scan_job(&root.id, "manual").unwrap();
+        let mut walk = job.walk(|_| {});
+        walk.0.as_mut().unwrap().unread.push(String::new());
+        let report = engine.finish_scan(job, walk).unwrap();
+
+        let mut rels: Vec<String> = engine
+            .list_projects(&ListQuery::default())
+            .unwrap()
+            .into_iter()
+            .map(|p| p.rel_path)
+            .collect();
+        rels.sort();
+        assert_eq!(rels, vec!["Gone", "Vase"], "{:?}", report.warnings);
+        let vase = engine.get_project(&format!("{}:Vase", root.id)).unwrap();
+        let files: Vec<&str> = vase.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(files, vec!["vase_v2.stl"]);
+        assert!(vase.warnings.is_empty(), "{:?}", vase.warnings);
+    }
 
     #[test]
     fn dir_names() {

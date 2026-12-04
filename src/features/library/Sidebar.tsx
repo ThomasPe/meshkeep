@@ -247,7 +247,9 @@ function RootTree({ root, filter, setFilter, onRescan, current }: { root: Librar
           </div>
         </ContextMenuTrigger>
         <ContextMenuContent data-testid="root-menu">
-          {onRescan && <ContextMenuItem disabled={!online} onSelect={() => onRescan(root.id)}><RefreshCw />{t('library.rescan')}</ContextMenuItem>}
+          {/* also for an offline root: a rescan is how the user asks whether it is back, and the only
+              way out for one that is held offline over an empty folder (its message says so) */}
+          {onRescan && <ContextMenuItem onSelect={() => onRescan(root.id)} data-testid="menu-rescan"><RefreshCw />{t('library.rescan')}</ContextMenuItem>}
           <ContextMenuItem disabled={!online} onSelect={() => reveal(root.id, '')} data-testid="menu-reveal-folder"><FolderOpen />{t('inspector.reveal')}</ContextMenuItem>
           <ContextMenuSeparator />
           <ContextMenuItem onSelect={() => navigate({ page: 'settings' })}><Settings />{t('nav.settings')}</ContextMenuItem>
