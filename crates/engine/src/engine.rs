@@ -1238,9 +1238,12 @@ impl Engine {
         }
         outcome.warnings.extend(packed_notes);
         // What the walk could not read is not gone (rule 3): the rows below a folder whose
-        // listing failed stay as they are, everything else is replaced (#115).
+        // listing failed stay as they are, everything else is replaced (#115). A row below a
+        // project this scan found is not one of them: that folder is the found project's
+        // now (a model was put next to it), and two rows over the same files would break
+        // the rule that projects do not nest.
         let kept = self.index.rebuild_root_keeping(id, &outcome.projects, |rel| {
-            outcome.left_unread(rel) || held.iter().any(|h| h == rel)
+            (outcome.left_unread(rel) || held.iter().any(|h| h == rel)) && !outcome.projects.iter().any(|p| lies_below(rel, &p.rel_path))
         })?;
         if kept > 0 {
             tracing::warn!("scan of {id}: {kept} project(s) kept, their folders could not be read");
@@ -1314,8 +1317,10 @@ impl Engine {
         let preview = p.thumbnail.as_deref().map(|t| t.trim().trim_start_matches("./").to_string());
         let mut carried = 0;
         for f in old.files {
-            let unread =
-                out.left_unread(&format!("{prefix}{}", f.rel_path)) || (sidecar_unread && preview.as_deref() == Some(f.rel_path.as_str()));
+            // only what the read of this project missed: an error elsewhere in the root does
+            // not bring back a file this project's own listing no longer shows
+            let unread = out.left_unread_in(&p.rel_path, &format!("{prefix}{}", f.rel_path))
+                || (sidecar_unread && preview.as_deref() == Some(f.rel_path.as_str()));
             let entry = in_archive.as_deref().is_some_and(|a| f.rel_path.starts_with(a));
             if !unread || entry || p.files.iter().any(|n| n.rel_path == f.rel_path) {
                 continue;
@@ -3292,11 +3297,6 @@ fn move_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::remove_dir_all(src)
 }
 
-/// Whether a path below a root (`/` separators) is one of the app's own folders or lies in
-/// one: `_Inbox`, `_Originals` and the import's staging folder directly below the root (the
-/// scanner skips them, so a project put there is gone from the library, and the staging
-/// folder is emptied by the next import of the same name), `.cache` and `.meshkeep` at any
-/// depth. Names compare without case: on Windows and macOS `_originals` is the same folder.
 /// `rel` lies below the folder `dir` (both relative to a root); an empty `dir` is the root.
 fn lies_below(rel: &str, dir: &str) -> bool {
     if dir.is_empty() {
@@ -3342,6 +3342,11 @@ fn spelling_in(dir: &Path, name: &str) -> String {
     }
 }
 
+/// Whether a path below a root (`/` separators) is one of the app's own folders or lies in
+/// one: `_Inbox`, `_Originals` and the import's staging folder directly below the root (the
+/// scanner skips them, so a project put there is gone from the library, and the staging
+/// folder is emptied by the next import of the same name), `.cache` and `.meshkeep` at any
+/// depth. Names compare without case: on Windows and macOS `_originals` is the same folder.
 fn reserved_rel(rel: &str) -> bool {
     let special = rel
         .split('/')
@@ -3457,7 +3462,51 @@ fn current_stamp(dir: &Path) -> Option<SidecarStamp> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_dir_name;
+    use super::{validate_dir_name, Engine};
+    use crate::model::{ListQuery, SyncMode};
+    use std::path::Path;
+
+    fn touch(p: &Path) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"solid x").unwrap();
+    }
+
+    /// #115: an error that named no folder (a listing that broke off somewhere in the root)
+    /// keeps every project row, since any of them may lie where it happened. It does not
+    /// bring back files: a project that was found was read by itself, and what its listing
+    /// no longer shows is gone.
+    #[test]
+    fn an_error_that_names_no_folder_keeps_projects_but_not_the_files_of_those_it_read() {
+        let data = tempfile::tempdir().unwrap();
+        let lib = tempfile::tempdir().unwrap();
+        touch(&lib.path().join("Vase/vase.stl"));
+        touch(&lib.path().join("Vase/lid.stl"));
+        touch(&lib.path().join("Gone/g.stl"));
+        let mut engine = Engine::open(data.path()).unwrap();
+        let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+        engine.scan_root(&root.id, |_| {}).unwrap();
+
+        std::fs::rename(lib.path().join("Vase/vase.stl"), lib.path().join("Vase/vase_v2.stl")).unwrap();
+        std::fs::remove_file(lib.path().join("Vase/lid.stl")).unwrap();
+        std::fs::remove_dir_all(lib.path().join("Gone")).unwrap();
+        let job = engine.scan_job(&root.id, "manual").unwrap();
+        let mut walk = job.walk(|_| {});
+        walk.0.as_mut().unwrap().unread.push(String::new());
+        let report = engine.finish_scan(job, walk).unwrap();
+
+        let mut rels: Vec<String> = engine
+            .list_projects(&ListQuery::default())
+            .unwrap()
+            .into_iter()
+            .map(|p| p.rel_path)
+            .collect();
+        rels.sort();
+        assert_eq!(rels, vec!["Gone", "Vase"], "{:?}", report.warnings);
+        let vase = engine.get_project(&format!("{}:Vase", root.id)).unwrap();
+        let files: Vec<&str> = vase.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(files, vec!["vase_v2.stl"]);
+        assert!(vase.warnings.is_empty(), "{:?}", vase.warnings);
+    }
 
     #[test]
     fn dir_names() {

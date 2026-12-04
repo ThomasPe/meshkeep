@@ -37,12 +37,26 @@ pub struct PackedEntry {
 pub const UNREADABLE_NOTE: &str = "packed archive entry cannot be read: ";
 
 impl PackedEntry {
-    /// The project warning for an entry that cannot be read.
+    /// The project warning for an entry that cannot be read. The reason stands in brackets
+    /// after the name and holds no " (" itself, which is how `noted_unreadable` finds the
+    /// name again.
     pub fn unreadable_note(&self) -> Option<String> {
         self.unreadable
             .as_ref()
             .map(|why| format!("{UNREADABLE_NOTE}{} ({why})", self.name))
     }
+}
+
+/// The project files (`<archive rel>/<entry>`) a project's warnings name as entries that
+/// cannot be read. The warnings are what the index keeps of that fact while a listing is
+/// remembered, so this is how code that only has the project knows which of its files have
+/// no bytes to offer: a preview cannot be made from one.
+pub fn noted_unreadable(archive_rel: &str, warnings: &[String]) -> Vec<String> {
+    warnings
+        .iter()
+        .filter_map(|w| w.strip_prefix(UNREADABLE_NOTE))
+        .filter_map(|rest| rest.rsplit_once(" (").map(|(name, _)| format!("{archive_rel}/{name}")))
+        .collect()
 }
 
 fn zip_err(path: &Path) -> impl FnOnce(zip::result::ZipError) -> EngineError + '_ {
@@ -394,6 +408,32 @@ mod tests {
     fn write(p: &Path, bytes: &[u8]) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, bytes).unwrap();
+    }
+
+    /// The warning about an entry that cannot be read names the entry, and the name is
+    /// found again whatever it holds, brackets included.
+    #[test]
+    fn unreadable_notes_name_their_files_again() {
+        let entry = |name: &str, why: Option<&str>| PackedEntry {
+            name: name.to_string(),
+            size: 1,
+            unreadable: why.map(str::to_string),
+        };
+        // how the zip reader prints a method it has no name for: a bracket, but no " ("
+        let method = "compression method Unsupported(12) is not supported";
+        let entries = [
+            entry("files/big (v2).stl", Some(method)),
+            entry("locked.stl", Some("password-protected")),
+            entry("fine (1).stl", None),
+        ];
+        let mut warnings: Vec<String> = entries.iter().filter_map(|e| e.unreadable_note()).collect();
+        warnings.push("packed archive Kit.zip is missing".to_string());
+        warnings.push("nested project.yaml ignored: a (b)/project.yaml".to_string());
+        assert_eq!(
+            noted_unreadable("Kit.zip", &warnings),
+            vec!["Kit.zip/files/big (v2).stl", "Kit.zip/locked.stl"]
+        );
+        assert!(noted_unreadable("Kit.zip", &[]).is_empty());
     }
 
     #[test]

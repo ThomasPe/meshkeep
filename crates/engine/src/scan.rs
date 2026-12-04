@@ -104,10 +104,22 @@ impl ScanOutcome {
     }
 
     /// Whether the scan read all of the project at `rel_path`: its sidecar, and every folder
-    /// and file at or below it.
+    /// and file at or below it. What could not be read above the project, or somewhere in
+    /// the root, says nothing about a project that was found: its own read names what it
+    /// missed.
     pub fn read_in_full(&self, rel_path: &str) -> bool {
-        let touches = |path: &String| is_at_or_below(rel_path, path) || is_at_or_below(path, rel_path);
-        !self.sidecars_unread.iter().any(|p| p == rel_path) && !self.unread.iter().any(touches)
+        !self.sidecars_unread.iter().any(|p| p == rel_path) && !self.unread.iter().any(|path| is_at_or_below(path, rel_path))
+    }
+
+    /// Whether the read of the project at `project_rel` could not see `rel_path` (relative to
+    /// the root): a path inside the project is named as unread, and `rel_path` is that path
+    /// or lies below it. Unlike `left_unread` this does not count what was missed outside
+    /// the project. A file the project's own listing no longer shows is gone, whatever went
+    /// wrong elsewhere in the root.
+    pub fn left_unread_in(&self, project_rel: &str, rel_path: &str) -> bool {
+        self.unread
+            .iter()
+            .any(|path| is_at_or_below(path, project_rel) && is_at_or_below(rel_path, path))
     }
 }
 
@@ -736,26 +748,48 @@ mod tests {
     }
 
     #[test]
-    fn a_project_is_read_in_full_unless_something_in_or_above_it_was_not() {
+    fn a_project_is_read_in_full_unless_something_in_it_was_not() {
         let out = ScanOutcome {
             unread: vec!["Kit/models".into(), "Locked".into(), "Solo/part.stl".into()],
             sidecars_unread: vec!["Named".into()],
             ..Default::default()
         };
         assert!(!out.read_in_full("Kit"), "a folder inside it");
-        assert!(!out.read_in_full("Locked/Deep"), "a folder above it");
+        assert!(!out.read_in_full("Locked"), "the project folder itself");
         assert!(!out.read_in_full("Solo"), "one of its files");
         assert!(!out.read_in_full("Named"), "its sidecar");
         assert!(!out.read_in_full(""), "the root as a project holds all of them");
         assert!(out.read_in_full("Open"));
         assert!(out.read_in_full("Kit 2"), "a name that only starts the same");
+        // a project that was found below a folder with a failed listing was read by itself
+        assert!(out.read_in_full("Locked/Deep"), "a folder above it");
         assert!(out.left_unread("Solo/part.stl"));
         assert!(!out.left_unread("Solo/other.stl"));
+
+        // inside a project only what that project's read named counts
+        assert!(out.left_unread_in("Kit", "Kit/models"));
+        assert!(out.left_unread_in("Kit", "Kit/models/deep/a.stl"));
+        assert!(!out.left_unread_in("Kit", "Kit/base.stl"));
+        assert!(out.left_unread_in("Solo", "Solo/part.stl"));
+        assert!(!out.left_unread_in("Solo", "Solo/other.stl"));
+        assert!(out.left_unread_in("", "Kit/models/a.stl"), "the root as a project");
+        assert!(
+            !out.left_unread_in("Locked/Deep", "Locked/Deep/a.stl"),
+            "unread above the project, not in it"
+        );
+        assert!(out.left_unread_in("Locked", "Locked/a.stl"), "the whole project");
+
+        // An error that named no folder: no project row may be taken for deleted, but a
+        // project that was found and read knows its own files.
         let anywhere = ScanOutcome {
             unread: vec![String::new()],
             ..Default::default()
         };
-        assert!(!anywhere.read_in_full("Open"));
+        assert!(anywhere.left_unread("Open"));
+        assert!(anywhere.read_in_full("Open"));
+        assert!(!anywhere.left_unread_in("Open", "Open/gone.stl"));
+        assert!(!anywhere.read_in_full(""), "the root as a project is where it happened");
+        assert!(anywhere.left_unread_in("", "gone.stl"));
         assert!(ScanOutcome::default().read_in_full("Open"));
     }
 

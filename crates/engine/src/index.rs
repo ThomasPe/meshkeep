@@ -281,7 +281,19 @@ impl Index {
             SidecarState::Ok => ("ok", None),
             SidecarState::Malformed(m) => ("malformed", Some(m.as_str())),
         };
-        let thumb = thumbs::choose_source(&p.files, p.thumbnail.as_deref());
+        // An entry of a packed archive that cannot be decoded is a file of the project, but
+        // no preview can come from it: the largest model being one would leave the project
+        // without a picture while a readable model sits next to it (#118).
+        let no_bytes = match p.packed.as_deref() {
+            Some(archive) => crate::packed::noted_unreadable(archive, &p.warnings),
+            None => Vec::new(),
+        };
+        let thumb = if no_bytes.is_empty() {
+            thumbs::choose_source(&p.files, p.thumbnail.as_deref())
+        } else {
+            let readable: Vec<FileEntry> = p.files.iter().filter(|f| !no_bytes.contains(&f.rel_path)).cloned().collect();
+            thumbs::choose_source(&readable, p.thumbnail.as_deref())
+        };
         tx.execute(
             "INSERT INTO projects (id, root_id, rel_path, title, creator, license, source_url, description, material, supports_required, thumbnail, total_bytes, file_count, model_count, modified, added, sidecar_state, sidecar_message, warnings, offline, favorite, slicer, thumb_source, thumb_kind, packed)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",

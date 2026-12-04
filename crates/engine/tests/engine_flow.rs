@@ -2254,9 +2254,16 @@ fn a_packed_entry_that_cannot_be_decoded_is_listed_and_unpacking_keeps_the_archi
         assert!(notes[0].contains("b.stl"), "{:?}", p.warnings);
     };
     listed(&engine);
+    // the preview comes from a model that can be read, not from the largest one
+    let preview_from = |engine: &Engine| {
+        let job = engine.thumb_queue(10).unwrap().into_iter().find(|j| j.project_id == id);
+        job.map(|j| j.rel_path)
+    };
+    assert_eq!(preview_from(&engine).as_deref(), Some("Clip.zip/a.stl"));
     // the second scan takes the listing from the index; the warning comes with it
     engine.scan_root(&root.id, |_| {}).unwrap();
     listed(&engine);
+    assert_eq!(preview_from(&engine).as_deref(), Some("Clip.zip/a.stl"));
     assert_eq!(engine.locate(&id, "Clip.zip/a.stl").unwrap().read().unwrap(), b"solid a");
     assert!(engine.locate(&id, "Clip.zip/b.stl").unwrap().read().is_err());
 
@@ -2537,4 +2544,106 @@ fn unpacking_an_archive_with_nothing_readable_in_it_is_refused() {
         "{:?}",
         p.files
     );
+}
+
+// ---- second review of the branch -----------------------------------------------------------
+
+/// #118: a zip stays packed only when the app can read at least one of its models. One it
+/// can read none of would be a project that shows no model, gets no preview and cannot be
+/// unpacked either.
+#[test]
+fn a_packed_import_needs_a_model_the_app_can_read() {
+    use meshkeep_engine::import::{ArchivePolicy, ImportAction, ImportRequest, ImportRequestItem};
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    let downloads = tempfile::tempdir().unwrap();
+    let sealed = downloads.path().join("Sealed.zip");
+    write_zip(
+        &sealed,
+        &[
+            ("a.stl", b"solid a, long enough"),
+            ("b.stl", b"solid b, a bit longer"),
+            ("readme.txt", b"hello"),
+        ],
+    );
+    mark_bzip2(&sealed, "a.stl");
+    mark_bzip2(&sealed, "b.stl");
+    let mixed = downloads.path().join("Mixed.zip");
+    write_zip(&mixed, &[("a.stl", b"solid a, long enough"), ("b.stl", b"solid b, a bit longer")]);
+    mark_bzip2(&mixed, "b.stl");
+
+    let mut engine = Engine::open(data.path()).unwrap();
+    plain_deleter(&mut engine);
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    let request = |source: &Path, name: &str| ImportRequest {
+        root_id: root.id.clone(),
+        archive_policy: ArchivePolicy::Trash,
+        apply_hints: false,
+        fetch_pages: false,
+        items: vec![ImportRequestItem {
+            source: source.to_path_buf(),
+            action: ImportAction::Packed,
+            name: name.to_string(),
+        }],
+    };
+
+    let report = engine.execute_import(&request(&sealed, "Sealed"), |_| {}).unwrap();
+    assert!(report.projects.is_empty(), "{:?}", report.projects);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(
+        report.errors[0].contains("none of the archive's 2 model file(s) can be read here"),
+        "{:?}",
+        report.errors
+    );
+    assert!(sealed.is_file(), "a refused archive stays where it was");
+    assert!(!lib.path().join("Sealed").exists());
+    assert!(!lib.path().join(".meshkeep-import").exists());
+
+    // one model that can be read is enough; the other is listed with its warning
+    let report = engine.execute_import(&request(&mixed, "Mixed"), |_| {}).unwrap();
+    assert_eq!(report.errors, Vec::<String>::new());
+    assert_eq!(report.projects, vec!["Mixed"]);
+    let id = format!("{}:Mixed", root.id);
+    assert!(engine.has_file(&id, "Mixed.zip/a.stl") && engine.has_file(&id, "Mixed.zip/b.stl"));
+}
+
+/// #115: a row is kept when its folder could not be read, but not below a project the same
+/// scan found. A model put next to two projects makes their folder one project; the row of
+/// the one that cannot be listed just then is not a second project inside it.
+#[test]
+fn a_row_below_a_project_the_scan_found_is_not_kept() {
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    touch(&lib.path().join("Sets/A/a.stl"), 10);
+    touch(&lib.path().join("Sets/B/b.stl"), 10);
+    touch(&lib.path().join("Other/Deep/o.stl"), 10);
+    let mut engine = Engine::open(data.path()).unwrap();
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(rel_paths(&engine), vec!["Other/Deep", "Sets/A", "Sets/B"]);
+
+    touch(&lib.path().join("Sets/plate.stl"), 10);
+    let Some(a) = Unlistable::new(&lib.path().join("Sets/A")) else {
+        return;
+    };
+    let Some(other) = Unlistable::new(&lib.path().join("Other")) else {
+        return;
+    };
+    let report = engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(
+        rel_paths(&engine),
+        vec!["Other/Deep", "Sets"],
+        "Sets is one project now; the row below a folder nothing was found in stays: {:?}",
+        report.warnings
+    );
+    let sets = engine.get_project(&format!("{}:Sets", root.id)).unwrap();
+    let files: Vec<&str> = sets.files.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(files, vec!["B/b.stl", "plate.stl"]);
+
+    drop(a);
+    drop(other);
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(rel_paths(&engine), vec!["Other/Deep", "Sets"]);
+    let sets = engine.get_project(&format!("{}:Sets", root.id)).unwrap();
+    assert_eq!(sets.files.len(), 3, "{:?}", sets.files);
 }

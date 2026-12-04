@@ -719,10 +719,23 @@ fn build_packed(root: &Path, source: &Path, target: &Path, policy: ArchivePolicy
         ));
     }
     let entries = crate::packed::list_entries(source)?;
-    if !entries.iter().any(|e| is_model(&e.name)) {
+    let models: Vec<&crate::packed::PackedEntry> = entries.iter().filter(|e| is_model(&e.name)).collect();
+    if models.is_empty() {
         return Err(EngineError::NotAllowed(
             "the archive holds no model files, so no project was created".into(),
         ));
+    }
+    // A packed project is read from its archive. With no model this build can decode (LZMA
+    // or bzip2 from 7-Zip, a password) it would list models that cannot be viewed, get no
+    // preview and cannot be unpacked either (#118).
+    if let (Some(why), true) = (
+        models.iter().find_map(|e| e.unreadable.as_deref()),
+        models.iter().all(|e| e.unreadable.is_some()),
+    ) {
+        return Err(EngineError::NotAllowed(format!(
+            "none of the archive's {} model file(s) can be read here ({why}), so it cannot stay packed; extract it with another program and import the folder",
+            models.len()
+        )));
     }
     let staging = root.join(STAGING_DIR).join(target.file_name().unwrap_or_default());
     if staging.exists() {
