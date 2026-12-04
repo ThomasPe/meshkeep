@@ -102,9 +102,16 @@ impl RootsStore {
     }
 
     /// Re-checks whether each root directory is reachable. Never removes anything.
+    /// Reachable means it can be listed: a folder that exists but refuses the listing (no
+    /// permission, a share that lost its session) is what a scan reports as offline, and
+    /// this check must not call it online again a moment later (#115).
     pub fn refresh_status(&mut self) -> Result<()> {
         for r in &mut self.roots {
-            r.status = if r.path.is_dir() { RootStatus::Online } else { RootStatus::Offline };
+            r.status = if fs::read_dir(&r.path).is_ok() {
+                RootStatus::Online
+            } else {
+                RootStatus::Offline
+            };
         }
         self.save()
     }

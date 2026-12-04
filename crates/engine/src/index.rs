@@ -216,15 +216,38 @@ impl Index {
             let rows = stmt.query_map(params![root_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        let mut kept = 0;
-        for (id, rel_path) in &rows {
-            if !found.contains(id.as_str()) && keep(rel_path) {
-                kept += 1;
-                continue;
+        let kept: Vec<&str> = rows
+            .iter()
+            .filter(|(id, rel_path)| !found.contains(id.as_str()) && keep(rel_path))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        // `projects_fts.id` has no index, so every statement on it reads the whole table:
+        // one statement for all rows, never one per project.
+        if kept.is_empty() {
+            tx.execute(
+                "DELETE FROM projects_fts WHERE id IN (SELECT id FROM projects WHERE root_id = ?1)",
+                params![root_id],
+            )?;
+            tx.execute("DELETE FROM projects WHERE root_id = ?1", params![root_id])?;
+        } else {
+            tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS scan_kept (id TEXT PRIMARY KEY); DELETE FROM scan_kept;")?;
+            {
+                let mut ins = tx.prepare("INSERT INTO scan_kept (id) VALUES (?1)")?;
+                for id in &kept {
+                    ins.execute(params![id])?;
+                }
             }
-            tx.execute("DELETE FROM projects_fts WHERE id = ?1", params![id])?;
-            tx.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+            tx.execute(
+                "DELETE FROM projects_fts WHERE id IN (SELECT id FROM projects WHERE root_id = ?1 AND id NOT IN (SELECT id FROM scan_kept))",
+                params![root_id],
+            )?;
+            tx.execute(
+                "DELETE FROM projects WHERE root_id = ?1 AND id NOT IN (SELECT id FROM scan_kept)",
+                params![root_id],
+            )?;
+            tx.execute("DELETE FROM scan_kept", [])?;
         }
+        let kept = kept.len() as u32;
         for p in projects {
             Self::insert_project(&tx, p)?;
         }
@@ -1208,6 +1231,30 @@ mod tests {
         );
         assert_eq!(ix.warnings_of("r1:Locked/A").unwrap(), Vec::<String>::new());
         assert_eq!(ix.warnings_of("r1:nope").unwrap(), Vec::<String>::new());
+        // the search table has one row per project again: the kept one, none of the removed
+        let search = |ix: &Index, text: &str| {
+            let q = ListQuery {
+                text: Some(text.to_string()),
+                ..Default::default()
+            };
+            ix.list(&q, None).unwrap().len()
+        };
+        assert_eq!(search(&ix, "Gone"), 0);
+        assert_eq!(search(&ix, "again"), 2);
+        let rows: i64 = ix.conn.query_row("SELECT COUNT(*) FROM projects_fts", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 3);
+        // the rows of another root are not touched by either way of deleting
+        let mut elsewhere = proj("x", "X", "Elsewhere", &[], &["m.stl"]);
+        elsewhere.id = Project::make_id("r2", "X");
+        elsewhere.root_id = "r2".into();
+        ix.rebuild_root("r2", &[elsewhere]).unwrap();
+        ix.rebuild_root_keeping("r1", &[], |rel| rel == "Open").unwrap();
+        assert_eq!(search(&ix, "Elsewhere"), 1);
+        assert_eq!(search(&ix, "again"), 1, "Open was kept, Locked/B is gone");
+        ix.rebuild_root("r1", &[]).unwrap();
+        assert_eq!(search(&ix, "Elsewhere"), 1);
+        let rows: i64 = ix.conn.query_row("SELECT COUNT(*) FROM projects_fts", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[test]

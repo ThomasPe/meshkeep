@@ -1198,6 +1198,28 @@ impl Engine {
             );
             return Err(self.keep_offline(id, root.path.clone(), message));
         }
+        // A folder that may still be a download bundle (its `files/` could not be listed)
+        // keeps the project the index has there, and with it what lies below: a folder
+        // inside that looks like a project of its own while `files/` is out of reach is one
+        // of that project's folders, not a second project over the same files.
+        let held: Vec<String> = outcome
+            .undecided
+            .iter()
+            .filter(|rel| matches!(self.index.project(&Project::make_id(id, rel)), Ok(Some(_))))
+            .cloned()
+            .collect();
+        if !held.is_empty() {
+            outcome.projects.retain(|p| !held.iter().any(|h| lies_below(&p.rel_path, h)));
+        }
+        // A project that was found but read in part keeps what the index knows of the rest.
+        if !outcome.unread.is_empty() || !outcome.sidecars_unread.is_empty() {
+            let mut projects = std::mem::take(&mut outcome.projects);
+            for p in &mut projects {
+                let carried = self.carry_over_unread(p, &outcome)?;
+                outcome.files += carried;
+            }
+            outcome.projects = projects;
+        }
         for p in &mut outcome.projects {
             p.favorite = self.collections.is_favorite(&p.id);
         }
@@ -1217,9 +1239,9 @@ impl Engine {
         outcome.warnings.extend(packed_notes);
         // What the walk could not read is not gone (rule 3): the rows below a folder whose
         // listing failed stay as they are, everything else is replaced (#115).
-        let kept = self
-            .index
-            .rebuild_root_keeping(id, &outcome.projects, |rel| outcome.left_unread(rel))?;
+        let kept = self.index.rebuild_root_keeping(id, &outcome.projects, |rel| {
+            outcome.left_unread(rel) || held.iter().any(|h| h == rel)
+        })?;
         if kept > 0 {
             tracing::warn!("scan of {id}: {kept} project(s) kept, their folders could not be read");
             outcome
@@ -1251,6 +1273,68 @@ impl Engine {
             warnings: outcome.warnings,
             millis: started.elapsed().as_millis(),
         })
+    }
+
+    /// What a read could not see of a project it did find is not gone (rule 3, #115): the
+    /// files at or below a path that could not be read, and the metadata of a `project.yaml`
+    /// that could not be opened, are taken from the index row as it was. The row would
+    /// otherwise be replaced by the part that was readable. Returns how many files were
+    /// carried over.
+    fn carry_over_unread(&self, p: &mut Project, out: &scan::ScanOutcome) -> Result<u32> {
+        if out.read_in_full(&p.rel_path) {
+            return Ok(0);
+        }
+        let Some(old) = self.index.project(&p.id)? else {
+            return Ok(0);
+        };
+        let sidecar_unread = out.sidecars_unread.iter().any(|rel| rel == &p.rel_path);
+        if sidecar_unread {
+            // the state stays "could not be read": that is what is true of the file now
+            p.title = old.title;
+            p.creator = old.creator;
+            p.license = old.license;
+            p.source_url = old.source_url;
+            p.description = old.description;
+            p.tags = old.tags;
+            p.material = old.material;
+            p.supports_required = old.supports_required;
+            p.thumbnail = old.thumbnail;
+            p.packed = old.packed;
+            p.warnings
+                .push("title, tags and the other fields are shown as they were read last".to_string());
+        }
+        let prefix = if p.rel_path.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", p.rel_path)
+        };
+        // the entries of a packed archive are added from the archive, not carried over
+        let in_archive = p.packed.as_ref().map(|rel| format!("{rel}/"));
+        // the saved preview is indexed through the sidecar that names it
+        let preview = p.thumbnail.as_deref().map(|t| t.trim().trim_start_matches("./").to_string());
+        let mut carried = 0;
+        for f in old.files {
+            let unread =
+                out.left_unread(&format!("{prefix}{}", f.rel_path)) || (sidecar_unread && preview.as_deref() == Some(f.rel_path.as_str()));
+            let entry = in_archive.as_deref().is_some_and(|a| f.rel_path.starts_with(a));
+            if !unread || entry || p.files.iter().any(|n| n.rel_path == f.rel_path) {
+                continue;
+            }
+            p.total_bytes += f.size;
+            p.modified = p.modified.max(f.modified);
+            p.files.push(f);
+            carried += 1;
+        }
+        if carried > 0 {
+            p.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            p.model_count = p.files.iter().filter(|f| f.kind == FileKind::Model).count() as u32;
+            if p.slicer.is_none() {
+                p.slicer = p.files.iter().find_map(|f| f.slicer.clone());
+            }
+            p.warnings
+                .push(format!("{carried} file(s) could not be read and are listed as they were seen last"));
+        }
+        Ok(carried)
     }
 
     /// Roots to read again when the app starts (LIB-3). A watcher only sees what happens
@@ -2182,6 +2266,7 @@ impl Engine {
         let mut out = scan::ScanOutcome::default();
         let mut fresh = scan::read_project(&root.id, &root.path, dir, &ignore, &mut out)?;
         fresh.favorite = self.collections.is_favorite(&fresh.id);
+        self.carry_over_unread(&mut fresh, &out)?;
         self.expand_packed(&mut fresh, dir);
         self.index.upsert_project(&fresh)?;
         fresh.sidecar_stamp = sidecar::read(dir).ok().flatten().map(|(_, s)| s);
@@ -2723,6 +2808,11 @@ impl Engine {
         for seg in dest_rel.split('/') {
             validate_dir_name(seg)?;
         }
+        // The checks below compare with the paths the index holds, which are spelled as the
+        // disk spells them. Where upper and lower case are one name to the file system,
+        // `gridfinity` is the folder `Gridfinity`, and has to be told so before it passes
+        // for a new folder next to the projects in it (#121).
+        let dest_rel = on_disk_rel(&root.path, &dest_rel);
         if reserved_rel(&dest_rel)
             || dest_rel
                 .split('/')
@@ -3015,6 +3105,15 @@ impl Engine {
         // What this build cannot decode stays in the archive, and so the archive stays in the
         // project whatever was asked: it is the only copy of those files (#118).
         let keep_archive = keep_archive || !unreadable.is_empty();
+        // Nothing that can be unpacked: dropping `packed:` would leave a project without its
+        // files in the listing and with no way to try again. It stays packed as it is.
+        if entries.is_empty() && !unreadable.is_empty() {
+            return Err(EngineError::NotAllowed(format!(
+                "{archive_rel}: none of its {} file(s) can be unpacked here ({}); open the archive with another program",
+                unreadable.len(),
+                unreadable[0].unreadable.as_deref().unwrap_or("unreadable"),
+            )));
+        }
         for e in &entries {
             let rel = packed::unpacked_rel(&e.name, strip.as_deref());
             if dir.join(&rel).exists() {
@@ -3198,6 +3297,51 @@ fn move_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// scanner skips them, so a project put there is gone from the library, and the staging
 /// folder is emptied by the next import of the same name), `.cache` and `.meshkeep` at any
 /// depth. Names compare without case: on Windows and macOS `_originals` is the same folder.
+/// `rel` lies below the folder `dir` (both relative to a root); an empty `dir` is the root.
+fn lies_below(rel: &str, dir: &str) -> bool {
+    if dir.is_empty() {
+        return !rel.is_empty();
+    }
+    rel.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// `rel` (relative to `root`, `/` separators) spelled as the file system spells it, as far
+/// as it exists: on a file system that takes `gridfinity` for `Gridfinity`, the name on disk
+/// is returned. Segments that do not exist yet stay as they were given.
+fn on_disk_rel(root: &Path, rel: &str) -> String {
+    let mut dir = root.to_path_buf();
+    let mut out: Vec<String> = Vec::new();
+    let mut segments = rel.split('/');
+    for seg in segments.by_ref() {
+        if dir.join(seg).symlink_metadata().is_err() {
+            out.push(seg.to_string());
+            break;
+        }
+        let name = spelling_in(&dir, seg);
+        dir.push(&name);
+        out.push(name);
+    }
+    out.extend(segments.map(str::to_string));
+    out.join("/")
+}
+
+/// The name under which `dir` lists the existing entry `name`: `name` itself when the
+/// listing has it, otherwise the one entry that differs from it in case only.
+fn spelling_in(dir: &Path, name: &str) -> String {
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    if names.iter().any(|n| n == name) {
+        return name.to_string();
+    }
+    let lower = name.to_lowercase();
+    let mut same = names.into_iter().filter(|n| n.to_lowercase() == lower);
+    match (same.next(), same.next()) {
+        (Some(only), None) => only,
+        _ => name.to_string(),
+    }
+}
+
 fn reserved_rel(rel: &str) -> bool {
     let special = rel
         .split('/')

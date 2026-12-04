@@ -2098,8 +2098,13 @@ fn a_root_that_cannot_be_listed_is_offline_and_keeps_its_projects() {
     assert_eq!(rel_paths(&engine), vec!["A", "B"], "the projects stay");
     assert!(engine.list_projects(&ListQuery::default()).unwrap().iter().all(|p| p.offline));
     assert_eq!(engine.root(&root.id).unwrap().status, RootStatus::Offline);
+    // the roots read the window does after every scan looks at the folder again: a folder
+    // that is there but still cannot be listed stays offline, and so do its projects
+    assert_eq!(engine.roots().unwrap()[0].status, RootStatus::Offline);
+    assert!(engine.list_projects(&ListQuery::default()).unwrap().iter().all(|p| p.offline));
 
     drop(locked);
+    assert_eq!(engine.roots().unwrap()[0].status, RootStatus::Online, "listable again");
     assert_eq!(engine.scan_root(&root.id, |_| {}).unwrap().projects, 2);
     assert_eq!(engine.root(&root.id).unwrap().status, RootStatus::Online);
     assert!(engine.list_projects(&ListQuery::default()).unwrap().iter().all(|p| !p.offline));
@@ -2324,6 +2329,24 @@ fn moves_and_renames_refuse_reserved_folders_and_folders_above_projects() {
     );
     let reserved = engine.move_files(&id("Loose"), &["x.stl".to_string()], &dest("_Originals"));
     assert!(matches!(reserved, Err(EngineError::NotAllowed(_))), "{reserved:?}");
+    // where upper and lower case are one name (Windows, macOS), `gridfinity` is that folder
+    if lib.path().join("gridfinity").is_dir() {
+        let other_case = engine.move_files(&id("Loose"), &["x.stl".to_string()], &dest("gridfinity"));
+        assert!(
+            matches!(&other_case, Err(EngineError::NotAllowed(m)) if m.contains("holds other projects")),
+            "{other_case:?}"
+        );
+        let inside = engine.move_files(&id("Loose"), &["x.stl".to_string()], &dest("GRIDFINITY/bins/sub"));
+        assert!(
+            matches!(&inside, Err(EngineError::NotAllowed(m)) if m.contains("inside another project")),
+            "{inside:?}"
+        );
+        let same = engine.move_files(&id("Loose"), &["x.stl".to_string()], &dest("loose"));
+        assert!(
+            matches!(&same, Err(EngineError::NotAllowed(m)) if m.contains("already")),
+            "{same:?}"
+        );
+    }
     assert!(lib.path().join("Loose/x.stl").is_file());
     assert!(!lib.path().join("Gridfinity/x.stl").exists());
 
@@ -2339,4 +2362,179 @@ fn moves_and_renames_refuse_reserved_folders_and_folders_above_projects() {
     assert!(lib.path().join("Gridfinity/Bins/x.stl").is_file());
     let deeper = engine.rename_project(&id("Gridfinity/Lids"), "_Originals").unwrap();
     assert_eq!(deeper.rel_path, "Gridfinity/_Originals");
+}
+
+// ---- review of the fixes above: what a scan read in part ------------------------------------
+
+/// #115: a project the scan found but could not read all of keeps the file rows below the
+/// folder it could not list, and a download bundle whose `files/` could not be listed is
+/// still the project it was, not gone and not split into the folders next to `files/`.
+#[test]
+fn a_project_read_in_part_keeps_what_the_index_knows_of_the_rest() {
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    touch(&lib.path().join("Kit/base.stl"), 10);
+    touch(&lib.path().join("Kit/models/a.stl"), 20);
+    touch(&lib.path().join("Kit/models/b.stl"), 30);
+    // a bundle of nothing but `files/`, and one with a picture and a folder of extras
+    touch(&lib.path().join("Bundle/files/model.stl"), 10);
+    touch(&lib.path().join("Wrap/cover.jpg"), 10);
+    touch(&lib.path().join("Wrap/files/w.stl"), 10);
+    touch(&lib.path().join("Wrap/extra/e.stl"), 10);
+    let mut engine = Engine::open(data.path()).unwrap();
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(rel_paths(&engine), vec!["Bundle", "Kit", "Wrap"]);
+    let id = |rel: &str| format!("{}:{rel}", root.id);
+    let files = |engine: &Engine, rel: &str| -> Vec<String> {
+        engine
+            .get_project(&id(rel))
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|f| f.rel_path)
+            .collect()
+    };
+    assert_eq!(files(&engine, "Kit"), vec!["base.stl", "models/a.stl", "models/b.stl"]);
+    assert_eq!(files(&engine, "Wrap"), vec!["cover.jpg", "extra/e.stl", "files/w.stl"]);
+
+    touch(&lib.path().join("Kit/new.stl"), 5);
+    let Some(models) = Unlistable::new(&lib.path().join("Kit/models")) else {
+        return;
+    };
+    let Some(bundle) = Unlistable::new(&lib.path().join("Bundle/files")) else {
+        return;
+    };
+    let Some(wrap) = Unlistable::new(&lib.path().join("Wrap/files")) else {
+        return;
+    };
+    let report = engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(rel_paths(&engine), vec!["Bundle", "Kit", "Wrap"], "{:?}", report.warnings);
+    // Kit: what could be read is read again, what could not is as it was
+    let kit = engine.get_project(&id("Kit")).unwrap();
+    assert_eq!(files(&engine, "Kit"), vec!["base.stl", "models/a.stl", "models/b.stl", "new.stl"]);
+    assert_eq!(kit.model_count, 4);
+    assert_eq!(kit.total_bytes, 65);
+    assert!(
+        kit.warnings.iter().any(|w| w.contains("2 file(s) could not be read")),
+        "{:?}",
+        kit.warnings
+    );
+    // the bundles: still the projects they were, with the files they had
+    assert_eq!(files(&engine, "Bundle"), vec!["files/model.stl"]);
+    assert_eq!(files(&engine, "Wrap"), vec!["cover.jpg", "extra/e.stl", "files/w.stl"]);
+    // an edit reads the one project again, and reads it the same way
+    let edited = engine
+        .update_metadata(
+            &id("Kit"),
+            UpdateMetadata {
+                title: Some("Kit, renamed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(edited.title, "Kit, renamed");
+    assert_eq!(edited.files.len(), 4, "{:?}", edited.files);
+
+    // readable again: the next scan is the whole truth
+    drop(models);
+    drop(bundle);
+    drop(wrap);
+    fs::remove_file(lib.path().join("Kit/models/b.stl")).unwrap();
+    fs::remove_dir_all(lib.path().join("Wrap/files")).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(rel_paths(&engine), vec!["Bundle", "Kit", "Wrap/extra"]);
+    assert_eq!(files(&engine, "Kit"), vec!["base.stl", "models/a.stl", "new.stl"]);
+    let kit = engine.get_project(&id("Kit")).unwrap();
+    assert_eq!(kit.title, "Kit, renamed");
+    assert!(kit.warnings.is_empty(), "{:?}", kit.warnings);
+}
+
+/// #116: a `project.yaml` that is there but cannot be opened does not reset the project to
+/// a folder name without tags. The index shows what it read last, and says so.
+#[test]
+fn a_sidecar_that_cannot_be_opened_keeps_the_metadata_read_last() {
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    touch(&lib.path().join("Vase/vase.stl"), 10);
+    touch(&lib.path().join("Fresh/fresh.stl"), 10);
+    let yaml = lib.path().join("Vase/project.yaml");
+    fs::write(&yaml, "metadata:\n  title: Spiral Vase\n  creator: Ada\n  tags: [decor, vase]\n").unwrap();
+    let mut engine = Engine::open(data.path()).unwrap();
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    let id = |rel: &str| format!("{}:{rel}", root.id);
+    assert_eq!(engine.get_project(&id("Vase")).unwrap().title, "Spiral Vase");
+
+    // a folder of that name: it is there, and reading it as a file fails on every system
+    fs::remove_file(&yaml).unwrap();
+    fs::create_dir(&yaml).unwrap();
+    fs::create_dir(lib.path().join("Fresh/project.yaml")).unwrap();
+    touch(&lib.path().join("Vase/lid.stl"), 10);
+    let report = engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(report.projects, 2, "{:?}", report.warnings);
+    let vase = engine.get_project(&id("Vase")).unwrap();
+    assert_eq!(vase.title, "Spiral Vase");
+    assert_eq!(vase.creator.as_deref(), Some("Ada"));
+    assert_eq!(vase.tags, vec!["decor", "vase"]);
+    assert_eq!(vase.model_count, 2, "the files are read as they are now");
+    assert!(matches!(vase.sidecar, SidecarState::Malformed(_)), "{:?}", vase.sidecar);
+    assert!(vase.warnings.iter().any(|w| w.contains("read last")), "{:?}", vase.warnings);
+    let found = engine
+        .list_projects(&ListQuery {
+            text: Some("decor".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(found.len(), 1, "still found by its tag");
+    // a project the index never read a sidecar of has nothing to keep
+    let fresh = engine.get_project(&id("Fresh")).unwrap();
+    assert_eq!(fresh.title, "Fresh");
+    assert!(matches!(fresh.sidecar, SidecarState::Malformed(_)));
+
+    // the file is back: its content counts again
+    fs::remove_dir(&yaml).unwrap();
+    fs::write(&yaml, "metadata:\n  title: Vase, second edition\n").unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    let vase = engine.get_project(&id("Vase")).unwrap();
+    assert_eq!(vase.title, "Vase, second edition");
+    assert!(vase.tags.is_empty());
+    assert!(matches!(vase.sidecar, SidecarState::Ok));
+}
+
+/// #118: an archive none of whose files can be decoded stays packed. Unpacking it would
+/// write nothing and take the files out of the listing.
+#[test]
+fn unpacking_an_archive_with_nothing_readable_in_it_is_refused() {
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    let zip = lib.path().join("Clip/Clip.zip");
+    write_zip(&zip, &[("a.stl", b"solid a, long enough"), ("b.stl", b"solid b, a bit longer")]);
+    mark_bzip2(&zip, "a.stl");
+    mark_bzip2(&zip, "b.stl");
+    let yaml = lib.path().join("Clip/project.yaml");
+    fs::write(&yaml, "packed: Clip.zip\n").unwrap();
+    let mut engine = Engine::open(data.path()).unwrap();
+    plain_deleter(&mut engine);
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    let id = engine.list_projects(&ListQuery::default()).unwrap()[0].id.clone();
+
+    for keep_archive in [false, true] {
+        let unpacked = engine.unpack_project(&id, keep_archive, &mut |_| {});
+        assert!(
+            matches!(&unpacked, Err(EngineError::NotAllowed(m)) if m.contains("none of its 2 file(s)")),
+            "{unpacked:?}"
+        );
+    }
+    assert!(zip.is_file());
+    assert_eq!(fs::read_to_string(&yaml).unwrap(), "packed: Clip.zip\n", "still packed");
+    assert_eq!(fs::read_dir(lib.path().join("Clip")).unwrap().count(), 2, "nothing was written");
+    let p = engine.get_project(&id).unwrap();
+    assert_eq!(p.packed.as_deref(), Some("Clip.zip"));
+    assert!(
+        engine.has_file(&id, "Clip.zip/a.stl") && engine.has_file(&id, "Clip.zip/b.stl"),
+        "{:?}",
+        p.files
+    );
 }
