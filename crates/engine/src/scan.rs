@@ -76,6 +76,51 @@ pub struct ScanOutcome {
     pub files: u32,
     pub ignored: u32,
     pub warnings: Vec<String>,
+    /// Folders whose listing failed, and files that could not be looked at, relative to the
+    /// root (`/` separators). What lies at or below them was not seen, which is not the same
+    /// as gone: the engine keeps what the index holds there, project rows and the file rows
+    /// of a project that was read in part (#115, rule 3). An empty string stands for
+    /// "somewhere in the root": the error named no folder, so nothing may be taken for
+    /// deleted.
+    pub unread: Vec<String>,
+    /// Folders that are no project by what could be read of them, but would be a download
+    /// bundle if a child folder that could not be listed holds models. A project the index
+    /// has at such a path stays.
+    pub undecided: Vec<String>,
+    /// Projects (paths relative to the root) whose `project.yaml` is there but could not be
+    /// opened. Their metadata was not read; what the index holds of it stays.
+    pub sidecars_unread: Vec<String>,
+}
+
+impl ScanOutcome {
+    /// Whether the scan could not see `rel_path` (a path relative to the root).
+    pub fn left_unread(&self, rel_path: &str) -> bool {
+        self.unread.iter().any(|dir| is_at_or_below(rel_path, dir))
+    }
+
+    /// Whether the scan read all of the project at `rel_path`: its sidecar, and every folder
+    /// and file at or below it. What could not be read above the project, or somewhere in
+    /// the root, says nothing about a project that was found: its own read names what it
+    /// missed.
+    pub fn read_in_full(&self, rel_path: &str) -> bool {
+        !self.sidecars_unread.iter().any(|p| p == rel_path) && !self.unread.iter().any(|path| is_at_or_below(path, rel_path))
+    }
+
+    /// Whether the read of the project at `project_rel` could not see `rel_path` (relative to
+    /// the root): a path inside the project is named as unread, and `rel_path` is that path
+    /// or lies below it. Unlike `left_unread` this does not count what was missed outside
+    /// the project. A file the project's own listing no longer shows is gone, whatever went
+    /// wrong elsewhere in the root.
+    pub fn left_unread_in(&self, project_rel: &str, rel_path: &str) -> bool {
+        self.unread
+            .iter()
+            .any(|path| is_at_or_below(path, project_rel) && is_at_or_below(rel_path, path))
+    }
+}
+
+/// `rel` is `dir` or lies below it; an empty `dir` is the root itself.
+fn is_at_or_below(rel: &str, dir: &str) -> bool {
+    dir.is_empty() || rel == dir || rel.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub struct IgnoreMatcher {
@@ -126,6 +171,18 @@ struct DirShape {
     media: bool,
     /// Non-ignored child directories: (name, directly contains models).
     children: Vec<(String, bool)>,
+    /// Child directories that could not be listed, so whether they hold models is unknown.
+    unread_children: Vec<String>,
+}
+
+/// What the boundary rule says about a directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Boundary {
+    Project,
+    NotProject,
+    /// Not a project by what could be read, but a container-named child could not be listed
+    /// and models in it would make the directory a download bundle.
+    Undecided,
 }
 
 fn dir_shape(dir: &Path, ignore: &IgnoreMatcher, root: &Path, look_into_children: bool) -> std::io::Result<DirShape> {
@@ -151,8 +208,15 @@ fn dir_shape(dir: &Path, ignore: &IgnoreMatcher, root: &Path, look_into_children
                 _ => {}
             }
         } else if ft.is_dir() && look_into_children {
-            let has_models = dir_shape(&path, ignore, root, false).map(|s| s.marker).unwrap_or(false);
-            shape.children.push((entry.file_name().to_string_lossy().into_owned(), has_models));
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let has_models = match dir_shape(&path, ignore, root, false) {
+                Ok(child) => child.marker,
+                Err(_) => {
+                    shape.unread_children.push(name.clone());
+                    false
+                }
+            };
+            shape.children.push((name, has_models));
         }
     }
     Ok(shape)
@@ -162,22 +226,38 @@ fn dir_shape(dir: &Path, ignore: &IgnoreMatcher, root: &Path, look_into_children
 /// contains a model or a sidecar, or when it is a download bundle: no models of its own, at
 /// least one container-named child (`files/`, `stl/`, ...) that holds models, and either
 /// media next to it or nothing but container children.
-fn dir_is_project(dir: &Path, ignore: &IgnoreMatcher, root: &Path, opts: &ScanOptions) -> std::io::Result<bool> {
+fn dir_is_project(dir: &Path, ignore: &IgnoreMatcher, root: &Path, opts: &ScanOptions) -> std::io::Result<Boundary> {
     let shape = dir_shape(dir, ignore, root, true)?;
     if shape.marker {
-        return Ok(true);
-    }
-    let container_with_models = shape.children.iter().any(|(n, m)| *m && opts.is_container_name(n));
-    if !container_with_models {
-        return Ok(false);
+        return Ok(Boundary::Project);
     }
     let all_containers = shape.children.iter().all(|(n, _)| opts.is_container_name(n));
-    Ok(shape.media || all_containers)
+    if !(shape.media || all_containers) {
+        return Ok(Boundary::NotProject);
+    }
+    if shape.children.iter().any(|(n, m)| *m && opts.is_container_name(n)) {
+        return Ok(Boundary::Project);
+    }
+    // `files/` is there but cannot be listed: with models in it this is a bundle, without
+    // them it is not, and nothing here can tell which
+    if shape.unread_children.iter().any(|n| opts.is_container_name(n)) {
+        return Ok(Boundary::Undecided);
+    }
+    Ok(Boundary::NotProject)
 }
 
-/// Whether `dir` still qualifies as a project under the boundary rule.
+/// What the boundary rule says about `dir`, for a caller that must not take "could not be
+/// told" for "no": an error is a listing that failed, `Undecided` a child that could not be
+/// listed. Neither says the project is gone (rule 3).
+pub fn project_boundary(dir: &Path, ignore: &IgnoreMatcher, root: &Path, opts: &ScanOptions) -> std::io::Result<Boundary> {
+    dir_is_project(dir, ignore, root, opts)
+}
+
+/// Whether `dir` qualifies as a project under the boundary rule, as far as it can be read:
+/// "could not be told" counts as no. For a folder that has to be a project for certain (the
+/// result of an import); a project the index holds is asked through `project_boundary`.
 pub fn is_project_dir(dir: &Path, ignore: &IgnoreMatcher, root: &Path, opts: &ScanOptions) -> bool {
-    dir_is_project(dir, ignore, root, opts).unwrap_or(false)
+    matches!(dir_is_project(dir, ignore, root, opts), Ok(Boundary::Project))
 }
 
 /// Collects every file beneath `project_dir` into a project. Does not write anything.
@@ -193,6 +273,10 @@ pub fn read_project(root_id: &str, root: &Path, project_dir: &Path, ignore: &Ign
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
+                // a folder that could not be opened is named; an error in the middle of a
+                // listing names nothing, so the whole project counts as read in part
+                let unread = e.path().unwrap_or(project_dir);
+                note_unread(out, to_rel_string(unread.strip_prefix(root).unwrap_or(unread)));
                 warnings.push(format!("unreadable entry: {e}"));
                 continue;
             }
@@ -226,6 +310,7 @@ pub fn read_project(root_id: &str, root: &Path, project_dir: &Path, ignore: &Ign
         let meta = match entry.metadata() {
             Ok(m) => m,
             Err(e) => {
+                note_unread(out, to_rel_string(rel_root));
                 warnings.push(format!("{rel_in_project}: {e}"));
                 continue;
             }
@@ -274,7 +359,14 @@ pub fn read_project(root_id: &str, root: &Path, project_dir: &Path, ignore: &Ign
             warnings.push(format!("project.yaml could not be parsed: {msg}"));
             (None, SidecarState::Malformed(msg))
         }
-        Err(e) => return Err(e),
+        // A sidecar another program holds open, or one the account may not read: the project
+        // is still there. One such file must not stop the scan of every other project (#116).
+        Err(e) => {
+            let msg = format!("project.yaml could not be read: {e}");
+            warnings.push(msg.clone());
+            out.sidecars_unread.push(rel_path.clone());
+            (None, SidecarState::Malformed(msg))
+        }
     };
     // The picture "use this view as preview" saves under `.meshkeep` is indexed only while the
     // sidecar points at it, so it can be the thumbnail source like any other image (VIEW-4).
@@ -341,6 +433,7 @@ pub fn read_project(root_id: &str, root: &Path, project_dir: &Path, ignore: &Ign
         tags: md.tags,
         material: pr.recommended_material,
         supports_required: pr.supports_required,
+        notes: pr.notes,
         thumbnail: sidecar.as_ref().and_then(|s| s.thumbnail.clone()),
         files,
         total_bytes: total,
@@ -370,7 +463,19 @@ pub fn scan_root(root_id: &str, root: &Path, opts: &ScanOptions, mut progress: i
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
+                // The root itself cannot be listed (no permission, a share that dropped after
+                // the check above): that is an offline root, not an empty one.
+                if e.depth() == 0 {
+                    return Err(EngineError::RootOffline(root.to_path_buf()));
+                }
+                // A folder that could not be opened is named; an error in the middle of a
+                // listing names nothing, so the whole root counts as not fully read.
+                let unread = e
+                    .path()
+                    .map(|p| to_rel_string(p.strip_prefix(root).unwrap_or(p)))
+                    .unwrap_or_default();
                 out.warnings.push(format!("unreadable entry: {e}"));
+                note_unread(&mut out, unread);
                 continue;
             }
         };
@@ -390,9 +495,19 @@ pub fn scan_root(root_id: &str, root: &Path, opts: &ScanOptions, mut progress: i
             continue;
         }
         let is_project = match dir_is_project(dir, &ignore, root, opts) {
-            Ok(v) => v,
+            Ok(Boundary::Project) => true,
+            Ok(Boundary::NotProject) => false,
+            // the walk goes on below: the child that could not be listed is named there
+            Ok(Boundary::Undecided) => {
+                out.undecided.push(to_rel_string(rel));
+                false
+            }
             Err(e) => {
+                if dir == root {
+                    return Err(EngineError::RootOffline(root.to_path_buf()));
+                }
                 out.warnings.push(format!("{}: {e}", to_rel_string(rel)));
+                note_unread(&mut out, to_rel_string(rel));
                 false
             }
         };
@@ -406,6 +521,12 @@ pub fn scan_root(root_id: &str, root: &Path, opts: &ScanOptions, mut progress: i
         }
     }
     Ok(out)
+}
+
+fn note_unread(out: &mut ScanOutcome, rel: String) {
+    if !out.unread.contains(&rel) {
+        out.unread.push(rel);
+    }
 }
 
 #[cfg(test)]
@@ -549,6 +670,131 @@ mod tests {
         let out = scan_root("r1", t.path(), &ScanOptions::default(), |_| {}).unwrap();
         assert!(matches!(out.projects[0].sidecar, SidecarState::Malformed(_)));
         assert_eq!(out.projects[0].title, "P");
+    }
+
+    /// #116: Notepad saves "Unicode" as UTF-16 and "ANSI" as the local code page. Such a file
+    /// is a sidecar that does not parse; as a read error it stopped the scan of the root.
+    #[test]
+    fn a_sidecar_that_is_not_utf8_is_malformed_and_the_scan_goes_on() {
+        let t = tempfile::tempdir().unwrap();
+        touch(&t.path().join("Ansi/a.stl"), 1);
+        touch(&t.path().join("Other/o.stl"), 1);
+        touch(&t.path().join("Utf16/u.stl"), 1);
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "metadata:\n  title: D\u{fc}se\n".encode_utf16() {
+            utf16.extend(unit.to_le_bytes());
+        }
+        fs::write(t.path().join("Utf16/project.yaml"), utf16).unwrap();
+        fs::write(t.path().join("Ansi/project.yaml"), b"metadata:\n  title: D\xFCse\n").unwrap();
+
+        let out = scan_root("r1", t.path(), &ScanOptions::default(), |_| {}).unwrap();
+        let names: Vec<_> = out.projects.iter().map(|p| p.rel_path.as_str()).collect();
+        assert_eq!(names, vec!["Ansi", "Other", "Utf16"]);
+        for bad in ["Ansi", "Utf16"] {
+            let p = out.projects.iter().find(|p| p.rel_path == bad).unwrap();
+            assert!(
+                matches!(&p.sidecar, SidecarState::Malformed(m) if m.contains("UTF-8")),
+                "{:?}",
+                p.sidecar
+            );
+            assert_eq!(p.title, bad, "the folder name stands in");
+            assert!(
+                out.warnings
+                    .iter()
+                    .any(|w| w.starts_with(&format!("{bad}: project.yaml could not be parsed"))),
+                "{:?}",
+                out.warnings
+            );
+        }
+        assert_eq!(out.projects[1].sidecar, SidecarState::Missing);
+        assert!(out.unread.is_empty());
+    }
+
+    /// #116: a sidecar that is there but cannot be read (held open by another program; here
+    /// a folder of that name) belongs to a project that is still there.
+    #[test]
+    fn a_sidecar_that_cannot_be_read_is_a_warning() {
+        let t = tempfile::tempdir().unwrap();
+        touch(&t.path().join("P/a.stl"), 1);
+        touch(&t.path().join("Q/b.stl"), 1);
+        fs::create_dir_all(t.path().join("P/project.yaml")).unwrap();
+        let out = scan_root("r1", t.path(), &ScanOptions::default(), |_| {}).unwrap();
+        assert_eq!(out.projects.len(), 2);
+        assert!(
+            matches!(&out.projects[0].sidecar, SidecarState::Malformed(m) if m.contains("could not be read")),
+            "{:?}",
+            out.projects[0].sidecar
+        );
+        assert_eq!(out.projects[0].model_count, 1);
+        assert_eq!(out.projects[1].sidecar, SidecarState::Missing);
+    }
+
+    #[test]
+    fn unread_folders_cover_what_lies_below_them() {
+        let out = ScanOutcome {
+            unread: vec!["Locked".into(), "Deep/Down".into()],
+            ..Default::default()
+        };
+        assert!(out.left_unread("Locked"));
+        assert!(out.left_unread("Locked/Bins"));
+        assert!(out.left_unread("Deep/Down/Further/In"));
+        assert!(!out.left_unread("Locked Up"), "a name that only starts the same");
+        assert!(!out.left_unread("Deep"));
+        assert!(!out.left_unread("Open/Locked"));
+        assert!(!ScanOutcome::default().left_unread("Anything"));
+        // an error that named no folder: nothing may be taken for deleted
+        let anywhere = ScanOutcome {
+            unread: vec![String::new()],
+            ..Default::default()
+        };
+        assert!(anywhere.left_unread("Anything/At/All"));
+        assert!(anywhere.left_unread(""));
+    }
+
+    #[test]
+    fn a_project_is_read_in_full_unless_something_in_it_was_not() {
+        let out = ScanOutcome {
+            unread: vec!["Kit/models".into(), "Locked".into(), "Solo/part.stl".into()],
+            sidecars_unread: vec!["Named".into()],
+            ..Default::default()
+        };
+        assert!(!out.read_in_full("Kit"), "a folder inside it");
+        assert!(!out.read_in_full("Locked"), "the project folder itself");
+        assert!(!out.read_in_full("Solo"), "one of its files");
+        assert!(!out.read_in_full("Named"), "its sidecar");
+        assert!(!out.read_in_full(""), "the root as a project holds all of them");
+        assert!(out.read_in_full("Open"));
+        assert!(out.read_in_full("Kit 2"), "a name that only starts the same");
+        // a project that was found below a folder with a failed listing was read by itself
+        assert!(out.read_in_full("Locked/Deep"), "a folder above it");
+        assert!(out.left_unread("Solo/part.stl"));
+        assert!(!out.left_unread("Solo/other.stl"));
+
+        // inside a project only what that project's read named counts
+        assert!(out.left_unread_in("Kit", "Kit/models"));
+        assert!(out.left_unread_in("Kit", "Kit/models/deep/a.stl"));
+        assert!(!out.left_unread_in("Kit", "Kit/base.stl"));
+        assert!(out.left_unread_in("Solo", "Solo/part.stl"));
+        assert!(!out.left_unread_in("Solo", "Solo/other.stl"));
+        assert!(out.left_unread_in("", "Kit/models/a.stl"), "the root as a project");
+        assert!(
+            !out.left_unread_in("Locked/Deep", "Locked/Deep/a.stl"),
+            "unread above the project, not in it"
+        );
+        assert!(out.left_unread_in("Locked", "Locked/a.stl"), "the whole project");
+
+        // An error that named no folder: no project row may be taken for deleted, but a
+        // project that was found and read knows its own files.
+        let anywhere = ScanOutcome {
+            unread: vec![String::new()],
+            ..Default::default()
+        };
+        assert!(anywhere.left_unread("Open"));
+        assert!(anywhere.read_in_full("Open"));
+        assert!(!anywhere.left_unread_in("Open", "Open/gone.stl"));
+        assert!(!anywhere.read_in_full(""), "the root as a project is where it happened");
+        assert!(anywhere.left_unread_in("", "gone.stl"));
+        assert!(ScanOutcome::default().read_in_full("Open"));
     }
 
     #[test]

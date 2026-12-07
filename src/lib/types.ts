@@ -59,6 +59,8 @@ export interface Project {
   tags: string[];
   material: string | null;
   supports_required: boolean | null;
+  /** `printing.notes` of the sidecar; read from the file by `get_project` and by a save, `null` in what the index hands out. */
+  notes: string | null;
   thumbnail: string | null;
   files: FileEntry[];
   total_bytes: number;
