@@ -18,7 +18,7 @@ export function TagEditor({ tags, onChange, disabled, className }: { tags: strin
       {tags.map((tag) => (
         <span key={tag} className="inline-flex items-center gap-1 rounded-full bg-secondary pl-2.5 pr-1 py-0.5 text-xs font-semibold text-secondary-foreground" data-testid="tag">
           {tag}
-          <button type="button" disabled={disabled} aria-label={`remove ${tag}`} onClick={() => onChange(tags.filter((x) => x !== tag))} className="rounded-full p-0.5 text-muted-foreground hover:bg-destructive/15 hover:text-destructive disabled:opacity-40"><X className="size-3" /></button>
+          <button type="button" disabled={disabled} aria-label={t('common.removeNamed', { name: tag })} onClick={() => onChange(tags.filter((x) => x !== tag))} className="rounded-full p-0.5 text-muted-foreground hover:bg-destructive/15 hover:text-destructive disabled:opacity-40"><X className="size-3" /></button>
         </span>
       ))}
       {adding ? (

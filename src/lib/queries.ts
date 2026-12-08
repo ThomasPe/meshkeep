@@ -80,8 +80,10 @@ export function invalidateLibrary(qc: QueryClient) {
  */
 export function patchProject(qc: QueryClient, id: string, patch: Partial<ProjectSummary> & Partial<Project>) {
   const cache = qc.getQueryCache();
-  const stale = [...cache.findAll({ queryKey: ['projects'] }), ...cache.findAll({ queryKey: keys.project(id) })].filter((q) => q.state.isInvalidated);
-  qc.setQueriesData<ProjectSummary[]>({ queryKey: ['projects'] }, (list) => list?.map((p) => (p.id === id ? { ...p, ...patch } : p)));
+  const stale = [...cache.findAll({ queryKey: ['projects'] }), ...cache.findAll({ queryKey: ['smartProjects'] }), ...cache.findAll({ queryKey: keys.project(id) })].filter((q) => q.state.isInvalidated);
+  // a smart collection is a list of the same projects (#125): without it the star of a card
+  // in there never changed, and the next click sent the same value again
+  for (const queryKey of [['projects'], ['smartProjects']]) qc.setQueriesData<ProjectSummary[]>({ queryKey }, (list) => list?.map((p) => (p.id === id ? { ...p, ...patch } : p)));
   qc.setQueryData<Project>(keys.project(id), (p) => (p ? { ...p, ...patch } : p));
   for (const q of stale) q.invalidate();
 }
@@ -111,11 +113,11 @@ export function useBackendEvents(onScan?: (rootId: string, found: number) => voi
         if (e.reason === 'resync' && e.report) toast.info(i18n.t('library.changedOutside'), { description: i18n.t('library.changedOutsideHint', { count: e.report.projects }), duration: 10_000 });
         void kickThumbQueue();
       });
-      const c = await b.onProjectChanged((e) => { qc.invalidateQueries({ queryKey: keys.project(e.projectId) }); qc.invalidateQueries({ queryKey: ['mcpAudit'] }); qc.invalidateQueries({ queryKey: ['projects'] }); qc.invalidateQueries({ queryKey: ['tags'] }); qc.invalidateQueries({ queryKey: ['facets'] }); qc.invalidateQueries({ queryKey: keys.stats }); void kickThumbQueue(); });
+      const c = await b.onProjectChanged((e) => { qc.invalidateQueries({ queryKey: keys.project(e.projectId) }); qc.invalidateQueries({ queryKey: ['mcpAudit'] }); qc.invalidateQueries({ queryKey: ['projects'] }); qc.invalidateQueries({ queryKey: ['smartProjects'] }); qc.invalidateQueries({ queryKey: ['tags'] }); qc.invalidateQueries({ queryKey: ['facets'] }); qc.invalidateQueries({ queryKey: keys.stats }); void kickThumbQueue(); });
       const s = await b.onScanProgress((p) => onScan?.(p.root_id, p.projects_found));
       const d = await b.onCollectionsChanged(() => { qc.invalidateQueries({ queryKey: keys.collections }); qc.invalidateQueries({ queryKey: keys.smart }); qc.invalidateQueries({ queryKey: ['projects'] }); qc.invalidateQueries({ queryKey: ['smartProjects'] }); });
       const i = await b.onInboxChanged((e) => { qc.invalidateQueries({ queryKey: keys.inbox(e.rootId) }); });
-      const w = await b.onWatchError((e) => { qc.invalidateQueries({ queryKey: keys.roots }); toast.warning(i18n.t('status.watchError'), { description: e.message, duration: 12_000 }); });
+      const w = await b.onWatchError(() => { qc.invalidateQueries({ queryKey: keys.roots }); toast.warning(i18n.t('status.watchError'), { description: i18n.t('settings.rootProblem.not_watched'), duration: 12_000 }); });
       if (dead) { a(); c(); s(); d(); i(); w(); return; }
       unlisten.push(a, c, s, d, i, w);
       // the catch-up scan at start runs while the window loads: if it ended before anyone
@@ -159,7 +161,8 @@ export function useSetFavorite() {
     mutationFn: async ({ id, favorite }: { id: string; favorite: boolean }) => (await getBackend()).setFavorite(id, favorite),
     onMutate: ({ id, favorite }) => { patchProject(qc, id, { favorite }); },
     onError: (_e, { id, favorite }) => { patchProject(qc, id, { favorite: !favorite }); },
-    onSettled: () => { qc.invalidateQueries({ queryKey: keys.stats }); },
+    // a smart collection of favorites gains or loses the project
+    onSettled: () => { qc.invalidateQueries({ queryKey: keys.stats }); qc.invalidateQueries({ queryKey: ['smartProjects'] }); },
   });
 }
 
@@ -201,7 +204,7 @@ export function useUpdateMetadata() {
       return { prev };
     },
     onError: (_e, { id }, ctx) => { if (ctx?.prev) qc.setQueryData(keys.project(id), ctx.prev); },
-    onSuccess: (project) => { qc.setQueryData(keys.project(project.id), project); qc.invalidateQueries({ queryKey: ['projects'] }); qc.invalidateQueries({ queryKey: ['tags'] }); },
+    onSuccess: (project) => { qc.setQueryData(keys.project(project.id), project); qc.invalidateQueries({ queryKey: ['projects'] }); qc.invalidateQueries({ queryKey: ['smartProjects'] }); qc.invalidateQueries({ queryKey: ['tags'] }); qc.invalidateQueries({ queryKey: ['facets'] }); },
   });
 }
 

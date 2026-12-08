@@ -33,7 +33,25 @@ pub fn run() {
     let config = RuntimeConfig::from_env_and_args();
     let (watch_tx, watch_rx) = mpsc::channel();
 
-    let builder = tauri::Builder::default()
+    // One running app per user (#134). Two of them hold `settings.json`, `roots.json` and
+    // `collections.json` in memory and write them whole, so the last one to save erased what
+    // the other had changed (favorites, settings), and both scanned into one index. A second
+    // start now brings the first one's window to the front and exits, before it opens
+    // anything. It has to be the first plugin, and it comes after the `--mcp` branch above:
+    // the bridge is meant to run next to the app.
+    let builder = tauri::Builder::default();
+    let builder = if config.single_instance {
+        builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+    } else {
+        builder
+    };
+    let builder = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())

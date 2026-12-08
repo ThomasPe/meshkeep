@@ -29,6 +29,11 @@
 - Disconnected volumes never cause index deletions.
 - The index is disposable and rebuildable; a corrupt index triggers a rebuild, not data
   loss.
+- One of the app's own files (`settings.json`, `roots.json`, `collections.json`) that
+  cannot be read does not stop the start: it is kept next to itself as
+  `<name>.broken-<time>`, the app starts from that file's defaults and says so.
+- One running app per user: a second start brings the running window to the front and
+  exits before it opens any data (`meshkeep --mcp`, the bridge, runs next to the app).
 - Every write to the library is logged.
 
 ## Platform & distribution

@@ -4,8 +4,9 @@
 //! Rules this module enforces:
 //! - Nothing is sent without a key; the key never reaches `settings.json` (the shell keeps
 //!   it in the OS credential store and hands it in per call).
-//! - Only the thumbnail PNG, file names and sizes, README/license text and the current
-//!   sidecar leave the machine. Model geometry never does.
+//! - Only the thumbnail PNG, file names and sizes, README/license text, the current sidecar
+//!   and the tags the library already uses leave the machine. Model geometry never does,
+//!   and neither does another text file or where the project lies in the library.
 //! - The model answers JSON against a fixed schema; the engine validates it before the UI
 //!   sees it (tags trimmed and lower-cased, licenses from a known list, lengths capped).
 //! - Responses are a cache keyed by a hash of the inputs (`<data dir>/ai-cache/`), never
@@ -702,6 +703,10 @@ pub struct AiSent {
     pub files: u32,
     pub documents: Vec<String>,
     pub sidecar: bool,
+    /// How many of the library's tags went along as the vocabulary to choose from. It is
+    /// part of the request, so it is part of what the dialog lists (#138).
+    #[serde(default)]
+    pub vocabulary: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -783,13 +788,27 @@ fn folder_name(p: &Project, root_dir: &Path) -> String {
     }
 }
 
-fn is_text_doc(name: &str) -> bool {
+/// The text files whose content may be sent: a README or a license, by name (`README*`,
+/// `LICENSE*`, `LICENCE*`, `COPYING*`; as `.md`, `.txt` or without an extension). `Some(0)`
+/// for a README, `Some(1)` for a license: READMEs go first.
+///
+/// It used to be every short-named `.md` or `.txt` as well, `passwords.txt` included, in
+/// file order, so that `a.txt` could take a README's place (#138). Rule 11 names README and
+/// license text, and that is all this lets through.
+fn sendable_doc(name: &str) -> Option<u8> {
     let lower = name.to_ascii_lowercase();
-    let ext_ok = lower.ends_with(".md") || lower.ends_with(".txt");
-    let stem_ok = ["readme", "license", "licence", "notes", "about", "info", "description"]
-        .iter()
-        .any(|k| lower.contains(k));
-    ext_ok && (stem_ok || lower.len() <= 24)
+    let stem = match lower.rsplit_once('.') {
+        Some((stem, "md" | "txt")) => stem,
+        Some(_) => return None,
+        None => lower.as_str(),
+    };
+    if stem.starts_with("readme") {
+        Some(0)
+    } else if ["license", "licence", "copying"].iter().any(|k| stem.starts_with(k)) {
+        Some(1)
+    } else {
+        None
+    }
 }
 
 fn clip(s: &str, max_chars: usize) -> String {
@@ -801,8 +820,8 @@ fn clip(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Builds the prompt from what the project already has on disk. Reads README-like text
-/// files and the cached thumbnail; never a model file.
+/// Builds the prompt from what the project already has on disk. Reads README and license
+/// files (`sendable_doc`) and the cached thumbnail; never a model file.
 pub fn prepare(
     data_dir: &Path,
     project: &Project,
@@ -814,10 +833,8 @@ pub fn prepare(
 ) -> Result<PreparedSuggestion> {
     let subject = folder_name(project, project_dir);
     let mut text = String::new();
+    // the folder's own name only: where it lies in the library is not sent (#138)
     text.push_str(&format!("Project folder: {subject}\n"));
-    if !project.rel_path.is_empty() {
-        text.push_str(&format!("Path in library: {}\n", project.rel_path));
-    }
     let mut sent = AiSent::default();
 
     // current sidecar values
@@ -862,13 +879,16 @@ pub fn prepare(
     }
     sent.files = project.files.len().min(MAX_FILES) as u32;
 
-    // README-like documents
-    let mut docs = 0;
-    for f in project
+    // README and license text: READMEs first, the ones at the top of the project before
+    // those further down
+    let mut candidates: Vec<(u8, usize, &crate::model::FileEntry)> = project
         .files
         .iter()
-        .filter(|f| f.kind == FileKind::Document && is_text_doc(&f.name))
-    {
+        .filter_map(|f| Some((sendable_doc(&f.name)?, f.rel_path.matches('/').count(), f)))
+        .collect();
+    candidates.sort_by(|a, b| (a.0, a.1, &a.2.rel_path).cmp(&(b.0, b.1, &b.2.rel_path)));
+    let mut docs = 0;
+    for (_, _, f) in candidates {
         if docs >= MAX_DOCS {
             break;
         }
@@ -887,6 +907,7 @@ pub fn prepare(
     if !vocabulary.is_empty() {
         text.push_str(&format!("\nLibrary tag vocabulary: {}\n", vocabulary.join(", ")));
     }
+    sent.vocabulary = vocabulary.len() as u32;
 
     // thumbnail
     let image_png = thumbnail.and_then(|p| match std::fs::read(p) {

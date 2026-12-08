@@ -134,7 +134,7 @@ Rules:
 - **Lazy creation.** `project.yaml` is only written when the user changes metadata.
   Scanning never creates or modifies sidecars.
 - Unknown keys are preserved on write so external tools can extend the file.
-- Writes are atomic (write temp file, then rename).
+- Writes are atomic (write temp file, flush it to disk, then rename).
 - **Conflict handling.** If the sidecar changed on disk while the user is editing it, the
   save is blocked and the user is asked to reload ("UI reload" strategy).
 

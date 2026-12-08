@@ -42,7 +42,6 @@
     "projects_one": "{{count}} Projekt",
     "projects_other": "{{count}} Projekte",
     "inView": "{{size}} in der Ansicht",
-    "filter": "Filter",
     "sort": "Sortieren",
     "sortModified": "Änderungsdatum",
     "sortTitle": "Titel",
@@ -95,7 +94,9 @@
     "duplicates": "Duplikate",
     "creatorSuggestions": "Creator-Vorschläge",
     "packed": "gepackt",
-    "packedHint": "Die Modelle bleiben in einem Zip im Projektordner; Meshkeep liest sie von dort"
+    "packedHint": "Die Modelle bleiben in einem Zip im Projektordner; Meshkeep liest sie von dort",
+    "clearSearch": "Suche leeren",
+    "viewMode": "Ansicht"
   },
   "inspector": {
     "open": "Öffnen",
@@ -174,7 +175,9 @@
       "from": "Gelesen von {{site}}:",
       "image": "Titelbild von {{host}}",
       "imageNote": "Wird einmal heruntergeladen und im Projektordner gespeichert, bleibt also erhalten, wenn die Seite verschwindet."
-    }
+    },
+    "suggestSentVocabulary_one": "{{count}} Tag aus deiner Bibliothek",
+    "suggestSentVocabulary_other": "{{count}} Tags aus deiner Bibliothek"
   },
   "project": {
     "back": "Bibliothek",
@@ -187,18 +190,15 @@
     "license": "Lizenz",
     "sourceUrl": "Quell-URL",
     "description": "Beschreibung",
-    "printing": "Druck",
     "material": "Empfohlenes Material",
     "any": "beliebig",
     "supportsRequired": "Stützen nötig",
     "notes": "Notizen",
     "notesPlaceholder": "0,2 mm, 15 % Füllung…",
-    "save": "In project.yaml speichern",
     "saved": "project.yaml gespeichert",
     "created": "project.yaml angelegt",
     "saveHint": "Änderungen werden automatisch in die project.yaml geschrieben, eine Sekunde nach der letzten Eingabe oder beim Verlassen des Formulars. Die Oberfläche aktualisiert sofort, die Datei wird atomar geschrieben.",
     "openInApp": "Mit Standard-App öffnen",
-    "viewer": "Viewer",
     "viewerHint": "Ziehen zum Drehen · Mausrad zum Zoomen",
     "loading": "Lade {{name}}…",
     "triangles": "{{count}} Dreiecke",
@@ -218,7 +218,6 @@
     "attachmentHint": "Archive innerhalb eines Projekts bleiben als Backups liegen. Sie werden nie entpackt oder durchsucht.",
     "images": "Bilder",
     "noImages": "Keine Bilder in diesem Projekt.",
-    "openImage": "Im Betrachter öffnen",
     "imageOf": "{{index}} von {{total}}",
     "loadingProgress": "{{name}} · {{percent}} %",
     "parsing": "{{name}} · wird gelesen…",
@@ -230,7 +229,9 @@
       "saving": "Speichert…",
       "retrying": "Nicht gespeichert. Neuer Versuch…",
       "failed": "Nicht gespeichert. Versuche es erneut oder bearbeite weiter.",
-      "saved": "Alle Änderungen gespeichert"
+      "saved": "Alle Änderungen gespeichert",
+      "conflict": "Nicht gespeichert: project.yaml wurde auf dem Datenträger geändert",
+      "resolve": "Entscheiden…"
     },
     "previewMenu": "Vorschau: neu erzeugen oder automatisch wählen",
     "useAsThumbnail": "Als Vorschau verwenden",
@@ -247,7 +248,11 @@
     "packedNoDelete": "Im gepackten Archiv: zuerst das Projekt entpacken",
     "modelStrip": "Modelle dieses Projekts",
     "showInViewer": "Im Viewer anzeigen",
-    "filesView": "Ansicht der Dateien"
+    "filesView": "Ansicht der Dateien",
+    "previousImage": "Vorheriges Bild",
+    "nextImage": "Nächstes Bild",
+    "webglUnavailable": "Die 3D-Ansicht steht hier nicht zur Verfügung (kein WebGL).",
+    "resetView": "Ansicht zurücksetzen"
   },
   "settings": {
     "title": "Einstellungen",
@@ -295,7 +300,6 @@
     "webview": "WebView",
     "testMode": "Testmodus",
     "scanDone": "Scan fertig: {{projects}} Projekte, {{files}} Dateien in {{time}}",
-    "scanFailed": "Scan fehlgeschlagen: {{message}}",
     "rootAdded": "{{path}} hinzugefügt. Scanne…",
     "rootRemoved": "{{path}} entfernt",
     "patternSaved": "Ignoriermuster gespeichert",
@@ -386,7 +390,7 @@
     "aiTesting": "Teste…",
     "aiTestOk": "Verbunden. Modell: {{model}}",
     "aiTestFailed": "Verbindung fehlgeschlagen: {{message}}",
-    "aiSent": "Was diesen Rechner verlässt, wenn du einen Vorschlag anforderst: das Vorschaubild des Projekts, Dateinamen und -größen, README- und Lizenztext sowie die bereits erfassten Metadaten. Modelldateien nie. Antworten werden im App-Datenordner zwischengespeichert.",
+    "aiSent": "Was diesen Rechner verlässt, wenn du einen Vorschlag anforderst: das Vorschaubild des Projekts, Dateinamen und -größen, README- und Lizenztext, die bereits erfassten Metadaten und die Tags, die deine Bibliothek schon verwendet, damit Vorschläge sie wiederverwenden. Modelldateien und andere Textdateien nie. Antworten werden im App-Datenordner zwischengespeichert.",
     "network": "Netzwerk",
     "networkHint": "Optionale Funktionen, die andere Seiten kontaktieren. Alle sind aus, bis du sie einschaltest, und jede ist in der Datenschutzerklärung beschrieben.",
     "fetchPages": "Modellseiten laden",
@@ -486,6 +490,12 @@
       "title": "Titel",
       "license": "Lizenz",
       "tags": "Tags"
+    },
+    "storeBuild": "Store",
+    "rootProblem": {
+      "unreachable": "Der Ordner ist nicht erreichbar: {{path}}",
+      "empty": "Der Ordner ist leer: {{path}}. Eine Freigabe, die nicht verbunden ist? Scanne ihn neu, wenn die Projekte wirklich weg sind.",
+      "not_watched": "Änderungen in diesem Ordner können nicht beobachtet werden. Stelle ihn auf „Regelmäßig prüfen“ um."
     }
   },
   "status": {
@@ -525,7 +535,12 @@
     "cancel": "Abbrechen",
     "close": "Schließen",
     "retry": "Erneut versuchen",
-    "loading": "Lade…"
+    "loading": "Lade…",
+    "collapse": "Zuklappen",
+    "expand": "Aufklappen",
+    "removeNamed": "{{name}} entfernen",
+    "resizeSidebar": "Breite der Seitenleiste ändern",
+    "resizeInspector": "Breite der Detailspalte ändern"
   },
   "favorites": {
     "add": "Zu Favoriten hinzufügen",
@@ -695,7 +710,8 @@
     "promotedMany_other": "{{count}} Projekte erstellt",
     "promoteFailedSome_one": "{{count}} Datei konnte nicht zum Projekt werden",
     "promoteFailedSome_other": "{{count}} Dateien konnten nicht zu Projekten werden",
-    "duplicateName": "Dieser Name wird doppelt verwendet"
+    "duplicateName": "Dieser Name wird doppelt verwendet",
+    "selectAll": "Alle Dateien auswählen"
   },
   "collections": {
     "title": "Sammlungen",
@@ -708,8 +724,6 @@
     "renameTitle": "Sammlung umbenennen",
     "deleteTitle": "„{{name}}“ löschen?",
     "deleteBody": "Nur die Sammlung wird entfernt. Projekte und Dateien bleiben, wo sie sind.",
-    "addTo": "Zu Sammlung hinzufügen",
-    "removeFrom": "Aus dieser Sammlung entfernen",
     "added": "Zu „{{name}}“ hinzugefügt",
     "emptyHint": "Rechtsklick auf ein Projekt, um es zu einer Sammlung hinzuzufügen, oder speichere eine Suche als smarte Sammlung.",
     "emptyCollection": "Diese Sammlung ist leer. Rechtsklick auf ein Projekt → Zu Sammlung hinzufügen.",
@@ -867,5 +881,17 @@
       "backspace": "⌫",
       "escape": "Esc"
     }
+  },
+  "startup": {
+    "reset": {
+      "settings": "Deine Einstellungen waren nicht lesbar und wurden zurückgesetzt",
+      "roots": "Die Liste deiner Bibliotheksordner war nicht lesbar",
+      "rootsHint": "Füge deine Ordner erneut hinzu. An ihrem Inhalt wurde nichts geändert.",
+      "collections": "Favoriten und Sammlungen waren nicht lesbar und beginnen leer",
+      "other": "{{file}} war nicht lesbar und wurde zurückgesetzt",
+      "kept": "Die unlesbare Datei liegt als {{kept}} in {{dir}}."
+    },
+    "indexRebuilt": "Der Bibliotheksindex war beschädigt und wird neu aufgebaut",
+    "indexRebuiltHint": "Deine Ordner werden neu eingelesen. Dateien und Metadaten sind nicht betroffen; Vorschaubilder werden neu erzeugt."
   }
 }

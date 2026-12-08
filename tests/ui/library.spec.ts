@@ -584,12 +584,13 @@ test('creator filter: click a creator on a card, chip appears, clear it', async 
   await page.getByTestId('project-card').filter({ hasText: 'Gridfinity Baseplates' }).getByTestId('card-creator').click();
   await expect(page.getByTestId('creator-chip')).toContainText('Zach Freedman');
   await expect(page.getByTestId('result-count')).toHaveText('2');
-  await page.getByRole('button', { name: 'clear creator' }).click();
+  // the chip's button says what it removes (and in the window's language, #154)
+  await page.getByRole('button', { name: 'Remove Zach Freedman' }).click();
   expect(Number(await page.getByTestId('result-count').textContent())).toBeGreaterThan(60);
   // from the inspector summary as well
   await page.getByTestId('inspector-creator').filter({ hasText: 'Lena Hofer' }).click();
   await expect(page.getByTestId('result-count')).toHaveText('2');
-  await page.getByRole('button', { name: 'clear creator' }).click();
+  await page.getByRole('button', { name: 'Remove Lena Hofer' }).click();
 });
 
 test('multi-selection: inspector actions add to a collection, favorite and delete', async ({ page }) => {
@@ -1043,14 +1044,14 @@ test('attribute filters: license, material and file type chips from the inspecto
   await page.getByTestId('facet-material').filter({ hasText: 'PETG' }).click();
   await expect(page.getByTestId('material-chip')).toHaveCount(0);
   await expect(page.getByTestId('result-count')).toHaveText('4');
-  await page.getByRole('button', { name: 'clear license' }).click();
+  await page.getByRole('button', { name: 'Remove CC-BY-NC-SA-4.0' }).click();
   await page.getByTestId('facet-filetype').filter({ hasText: 'OBJ' }).click();
   await expect(page.getByTestId('filetype-chip')).toContainText('OBJ');
   await expect(page.getByTestId('result-count')).toHaveText('1');
   await expect(page.getByTestId('project-card')).toContainText(['Phone Stand']);
   // the filtered state can be saved as a smart collection
   await expect(page.getByTestId('save-smart')).toBeVisible();
-  await page.getByRole('button', { name: 'clear file type' }).click();
+  await page.getByRole('button', { name: 'Remove obj' }).click();
   expect(Number(await page.getByTestId('result-count').textContent())).toBeGreaterThan(60);
 });
 

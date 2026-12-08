@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { reportError } from '@/lib/errors';
 import { useCreateCollection, useCreateSmartCollection, useDeleteCollection, useDeleteSmartCollection, useRenameCollection, useRenameSmartCollection } from '@/lib/queries';
+import { navigate } from '@/lib/router';
 import { useUi } from '@/lib/store';
 import type { ListQuery } from '@/lib/types';
 import { create } from 'zustand';
@@ -26,7 +27,8 @@ export const useCollectionDialog = create<{ state: CollectionDialogState; open: 
   close: () => set({ state: { kind: 'none' } }),
 }));
 
-/** Name / confirm dialogs for manual and smart collections (NAV-7, NAV-8). Rendered once. */
+/** Name / confirm dialogs for manual and smart collections (NAV-7, NAV-8). Rendered once, in
+ * the shell: the sidebar and a project's actions open them on the project page as well (#122). */
 export function CollectionDialogs({ onCreated }: { onCreated?: (id: string, addProjectIds?: string[]) => void }) {
   const { t } = useTranslation();
   const { state, close } = useCollectionDialog();
@@ -45,7 +47,7 @@ export function CollectionDialogs({ onCreated }: { onCreated?: (id: string, addP
     const onError = (e: unknown) => reportError(e);
     switch (state.kind) {
       case 'create':
-        createC.mutate(name, { onSuccess: (c) => { close(); toast.success(t('collections.created', { name: c.name })); onCreated?.(c.id, state.addProjectIds); if (!state.addProjectIds) setFilter({ kind: 'collection', id: c.id }); }, onError });
+        createC.mutate(name, { onSuccess: (c) => { close(); toast.success(t('collections.created', { name: c.name })); onCreated?.(c.id, state.addProjectIds); if (!state.addProjectIds) { setFilter({ kind: 'collection', id: c.id }); navigate({ page: 'library' }); } }, onError });
         break;
       case 'rename':
         renameC.mutate({ id: state.id, name }, { onSuccess: close, onError });

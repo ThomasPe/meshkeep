@@ -43,14 +43,19 @@ merged. `docs/store/README.md` has the whole pipeline.
 
 1. **Scanning never writes.** `project.yaml` is created on the user's first edit only.
 2. **Sidecar writes are atomic and conflict-checked.** Pass the `sidecar_stamp` you read;
-   handle `sidecar_conflict` in the UI (reload or overwrite, user's choice). The stamp's
+   handle `sidecar_conflict` in the UI (reload or overwrite, user's choice; `useSidecarSave`
+   and `SidecarConflictDialog` do it for every save path). Every file the engine owns is
+   written through `fsutil::write_atomic` (temp file, flushed to disk, renamed). The stamp's
    `mtime_unix_nanos` is a decimal string on the wire: as a JSON number it exceeds 2^53 and
    JavaScript rounds it, which made every second save conflict.
 3. **Offline roots keep their projects.** Never delete index rows because a path is missing.
 4. **The frontend never touches the file system.** Everything goes through engine commands
    with explicit capabilities; no `fs` plugin exposure.
 5. **Every user-facing string goes through `t()`**, and `de.json` mirrors `en.json`
-   (a unit test enforces parity).
+   (a unit test enforces parity; the lint rule `meshkeep/no-literal-text` rejects literal
+   text and labels in `.tsx`). What the engine reports to the user comes with a code or a
+   kind the window has words for (`AppError.code`, `LibraryRoot.last_error_kind`), not only
+   an English message.
 6. **Heavy work stays off the UI thread:** geometry parsing and thumbnail rendering in Web
    Workers (main-thread fallback only where a webview has no WebGL in workers), hashing and
    scanning in Rust. Render the viewport on demand, not in a free-running loop.
@@ -67,7 +72,10 @@ merged. `docs/store/README.md` has the whole pipeline.
    without a key; the key lives in the OS credential store (`src-tauri/src/keys.rs`, one
    entry per provider, and a call only ever gets the configured provider's), never in
    `settings.json`, logs or the feedback excerpt. Only the thumbnail PNG, file names and sizes,
-   README/license text and the current sidecar are sent, never model geometry. The engine
+   README/license text (files named `README*`, `LICENSE*`, `LICENCE*`, `COPYING*`; no other
+   text file), the current sidecar and the library's tag vocabulary are sent, never model
+   geometry and not where the project lies in the library; `AiSent` reports all of it and
+   the dialog lists it. The engine
    validates the JSON answer; the user ticks fields in a dialog and the result goes through
    the normal sidecar save with its stamp. Answers are a cache (`<data dir>/ai-cache/`).
    The MCP tool `suggest_metadata` is the same call for an agent, behind its own switch

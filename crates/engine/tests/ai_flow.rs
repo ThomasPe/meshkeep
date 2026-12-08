@@ -110,6 +110,49 @@ fn no_key_means_no_call_and_the_key_stays_out_of_settings() {
     }
 }
 
+/// #138: rule 11 names what a request may hold. Another text file is not on that list,
+/// however short its name, and neither is the place of the project in the library.
+#[test]
+fn only_readme_and_license_text_is_sent_and_no_path() {
+    let (_data, lib, mut engine, clips) = library();
+    let dir = lib.path().join("Desk/Cable Clips");
+    touch(&dir.join("secrets.txt"), b"hunter2");
+    touch(&dir.join("a.md"), b"private notes");
+    touch(&dir.join("notes.txt"), b"call Mia back");
+    touch(&dir.join("LICENSE"), b"CC-BY-4.0, see creativecommons.org");
+    touch(&dir.join("docs/readme_de.txt"), b"Kabelclips");
+    let root = engine.roots().unwrap()[0].id.clone();
+    engine.scan_root(&root, |_| {}).unwrap();
+
+    let prepared = engine.ai_prepare_suggestion(&clips).unwrap();
+    let text = &prepared.request.text;
+    assert_eq!(
+        prepared.sent.documents,
+        vec!["README.md", "docs/readme_de.txt"],
+        "READMEs first, the nearest one before the others; two at most"
+    );
+    assert!(text.contains("By Maker Mia") && text.contains("Kabelclips"));
+    for private in ["hunter2", "private notes", "call Mia back"] {
+        assert!(!text.contains(private), "{private:?} is not README or license text");
+    }
+    // their names are in the file list (rule 11: file names and sizes), their content is not
+    assert!(text.contains("- secrets.txt (document"));
+
+    // without the second README the license takes its place, and still no other file
+    fs::remove_file(dir.join("docs/readme_de.txt")).unwrap();
+    engine.scan_root(&root, |_| {}).unwrap();
+    let prepared = engine.ai_prepare_suggestion(&clips).unwrap();
+    assert_eq!(prepared.sent.documents, vec!["README.md", "LICENSE"]);
+
+    // where the project lies: not the folder on disk, not the path inside the library
+    let text = &prepared.request.text;
+    let lib_dir = lib.path().to_string_lossy();
+    assert!(!text.contains(lib_dir.as_ref()), "no absolute path");
+    assert!(!text.contains("Desk/Cable Clips") && !text.contains("Desk\\Cable Clips"));
+    assert!(text.contains("Project folder: Cable Clips\n"));
+    assert!(!prepared.request.system.contains(lib_dir.as_ref()));
+}
+
 #[test]
 fn suggestion_is_validated_cached_and_reports_what_was_sent() {
     let (data, _lib, mut engine, clips) = library();
@@ -133,6 +176,7 @@ fn suggestion_is_validated_cached_and_reports_what_was_sent() {
     assert_eq!(s.sent.documents, vec!["README.md"]);
     assert!(!s.sent.thumbnail, "no preview rendered yet");
     assert!(!s.sent.sidecar);
+    assert_eq!(s.sent.vocabulary, 2, "the two tags of the vase go along, and the report says so");
     assert!(data.path().join("ai-cache").is_dir());
 
     // same inputs: served from the cache, the provider is not asked again

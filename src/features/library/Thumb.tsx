@@ -16,7 +16,8 @@ interface Props {
 /** Project preview: the cached PNG when there is one, otherwise a quiet glyph on the Gallery gradient. */
 export function Thumb({ thumb, projectId, kind = 'model', className, children }: Props) {
   const fresh = useThumbs((s) => (projectId ? s.fresh[projectId] : undefined));
-  const url = useThumbnail(thumb ?? fresh ?? null);
+  const rev = useThumbs((s) => (projectId ? s.rev[projectId] ?? 0 : 0));
+  const url = useThumbnail(thumb ?? fresh ?? null, rev);
   const Icon = kind === 'image' ? ImageIcon : kind === 'document' ? FileText : kind === 'attachment' ? Archive : Box;
   return (
     <div className={cn('relative thumb-bg text-thumb', className)}>

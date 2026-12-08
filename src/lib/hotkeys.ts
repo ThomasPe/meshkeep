@@ -55,8 +55,12 @@ export function matchHotkey(e: KeyLike, mac = isMac()): Hotkey | null {
 }
 
 const FIELDS = 'input, textarea, select, [contenteditable=""], [contenteditable="true"]';
-/** Radix renders these only while they are open (and while they animate out). */
-const OVERLAYS = '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]';
+/**
+ * Radix renders these only while they are open (and while they animate out). A list box
+ * counts only as the popup of an open select (`data-state`): a page may show a permanent one,
+ * like the strip of models under the viewer, which switched every shortcut off there (#128).
+ */
+export const OVERLAYS = '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"][data-state="open"]';
 
 type Closest = { closest?: (sel: string) => unknown } | null;
 

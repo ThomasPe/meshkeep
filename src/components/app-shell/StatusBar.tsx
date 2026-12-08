@@ -6,7 +6,7 @@ import { useThumbs } from '@/lib/thumbs/queue';
 import { useUi } from '@/lib/store';
 import { cn } from '@/lib/utils';
 
-export function StatusBar({ scanning }: { scanning: ScanState }) {
+export function StatusBar({ scanning, showSelection }: { scanning: ScanState; showSelection: boolean }) {
   const { t, i18n } = useTranslation();
   const roots = useRoots();
   const stats = useLibraryStats();
@@ -35,7 +35,7 @@ export function StatusBar({ scanning }: { scanning: ScanState }) {
       <span className="ml-auto flex gap-5">
         {pending > 0 && !thumbs.unavailable && <span className="flex items-center gap-2" data-testid="status-thumbs"><Dot className="animate-pulse bg-accent-foreground" />{t('status.thumbs', { done: total - pending, total })}</span>}
         {thumbs.unavailable && <span className="text-warning" title={thumbs.unavailable} data-testid="status-thumbs-unavailable">{t('status.thumbsUnavailable')}</span>}
-        {selected.length > 0 && <span data-testid="status-selected">{t('library.selected', { count: selected.length })}</span>}
+        {showSelection && selected.length > 0 && <span data-testid="status-selected">{t('library.selected', { count: selected.length })}</span>}
         {stats.data && <span>{t('status.total', { count: stats.data.projects, size: formatBytes(stats.data.totalBytes, i18n.language) })}</span>}
       </span>
     </footer>

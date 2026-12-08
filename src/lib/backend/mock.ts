@@ -3,7 +3,7 @@
 import type { Backend, Unlisten } from './index';
 import { generate3mf, generateObj, generateStl } from '@/lib/mesh/generate';
 import { showcaseLanguage, showcaseProjects, showcaseStl } from './showcase';
-import type { AppError, Collection, FacetCount, FileEntry, FileKind, FileThumb, ThumbLocation, FolderNode, ImportItem, ImportProgress, InboxFile, LibraryChanged, LibraryRoot, ListQuery, Project, ProjectSummary, ScanProgress, SidecarStamp, SmartCollection, TagCount, ThumbJob, UpdateMetadata, HashProgress, AiProviderKind, AiSettings, AiSettingsView, MetadataSuggestion, Hints, CreatorSuggestion, EnrichProgress, McpAuditEntry, McpSettings, ConventionDeviation, PackProgress, PackReport, ImportReport } from '@/lib/types';
+import type { AppError, Collection, FacetCount, FileEntry, FileKind, FileThumb, ThumbLocation, FolderNode, ImportItem, ImportProgress, InboxFile, LibraryChanged, LibraryRoot, ListQuery, Project, ProjectSummary, ScanProgress, SidecarStamp, SmartCollection, TagCount, ThumbJob, UpdateMetadata, HashProgress, AiProviderKind, AiSettings, AiSettingsView, MetadataSuggestion, Hints, CreatorSuggestion, EnrichProgress, McpAuditEntry, McpSettings, ConventionDeviation, PackProgress, PackReport, ImportReport, StartupNotice } from '@/lib/types';
 
 const kindOf = (name: string): FileKind => {
   const ext = name.split('.').pop()?.toLowerCase() ?? '';
@@ -56,12 +56,19 @@ function mk(root_id: string, rel_path: string, title: string, o: Partial<MockPro
 
 /** Mirrors the engine's thumbnail source choice (thumbs.rs). */
 function thumbSourceOf(p: MockProject): ThumbJob | null {
+  const job = (file: FileEntry, source: ThumbJob['source']): ThumbJob => ({ project_id: p.id, rel_path: file.rel_path, source, size: file.size, modified: file.modified });
   const chosen = p.thumbnail ? p.files.find((x) => x.rel_path === p.thumbnail && x.kind === 'image') : null;
-  if (chosen) return { project_id: p.id, rel_path: chosen.rel_path, source: 'image' };
+  if (chosen) return job(chosen, 'image');
   const renderable = p.files.filter((x) => x.kind === 'model' && /\.(stl|obj|3mf)$/i.test(x.name)).sort((a, b) => b.size - a.size)[0];
-  if (renderable) return { project_id: p.id, rel_path: renderable.rel_path, source: 'render' };
+  if (renderable) return job(renderable, 'render');
   const img = p.files.find((x) => x.kind === 'image');
-  return img ? { project_id: p.id, rel_path: img.rel_path, source: 'image' } : null;
+  return img ? job(img, 'image') : null;
+}
+
+/** As the engine: a result counts only for the file state its job was handed out for (#124). */
+function jobIsCurrent(p: MockProject, job: ThumbJob): boolean {
+  const now = thumbSourceOf(p);
+  return !!now && now.rel_path === job.rel_path && now.size === job.size && now.modified === job.modified;
 }
 
 async function generateImage(seed: number, width = 256, height = 192): Promise<ArrayBuffer> {
@@ -208,8 +215,29 @@ export function createMockBackend(): Backend {
   // window.__mockExternalEdit(id, patch): another program writes project.yaml (new values, a new
   // stamp) and the watcher tells the window;
   // window.__mockHoldOffline(rootId): a scan found the root's folder empty, kept its projects
-  // and set it offline, as the engine does for a mount point without its share.
-  const hooks = window as unknown as { __mockExternalEdit?: (id: string, patch: Partial<MockProject>) => void; __mockHoldOffline?: (rootId: string) => void };
+  // and set it offline, as the engine does for a mount point without its share;
+  // window.__mockChangeSource(id): the file a project's preview is made from was overwritten
+  // (larger, newer) and a rescan saw it, so the preview is stale;
+  // window.__mockAddFile(id, name, size): a file appeared in the project's folder.
+  const hooks = window as unknown as { __mockExternalEdit?: (id: string, patch: Partial<MockProject>) => void; __mockHoldOffline?: (rootId: string) => void; __mockChangeSource?: (id: string) => void; __mockAddFile?: (id: string, name: string, size: number) => void };
+  hooks.__mockAddFile = (id, name, size) => {
+    const p = find(id);
+    p.files.push(f(name, size, 0));
+    p.model_count = p.files.filter((x) => x.kind === 'model').length;
+    p.total_bytes = p.files.reduce((a, x) => a + x.size, 0);
+    listeners.proj.forEach((cb) => cb({ projectId: id }));
+  };
+  hooks.__mockChangeSource = (id) => {
+    const p = find(id);
+    const file = p.files.find((x) => x.rel_path === thumbSourceOf(p)?.rel_path);
+    if (!file) return;
+    file.size = file.size * 3 + 4096;
+    file.modified = new Date().toISOString();
+    p.total_bytes = p.files.reduce((a, x) => a + x.size, 0);
+    p.thumb = null;
+    failed.delete(id);
+    listeners.lib.forEach((cb) => cb({ rootId: p.root_id, report: null, reason: 'watch' }));
+  };
   hooks.__mockExternalEdit = (id, patch) => {
     const p = find(id);
     Object.assign(p, patch);
@@ -221,13 +249,14 @@ export function createMockBackend(): Backend {
     if (!r) return;
     r.status = 'offline';
     r.last_error = `folder is empty: ${r.path} (a share that is not connected?); rescan it if the projects are gone`;
+    r.last_error_kind = 'empty';
     for (const p of projects) if (p.root_id === rootId) p.offline = true;
     listeners.lib.forEach((cb) => cb({ rootId, report: null, reason: 'watch' }));
   };
 
   return {
     kind: 'mock',
-    async appInfo() { return { version: '0.1.0-mock', dataDir: 'in-memory', testMode: false, e2eBuild: false, updater: true, store: false, channel: 'stable', os: 'browser', arch: 'n/a', webview: navigator.userAgent.split(') ').pop() ?? '', osVersion: 'Browser' }; },
+    async appInfo() { return { version: '0.1.0-mock', dataDir: 'in-memory', testMode: false, e2eBuild: false, updater: true, store: false, channel: 'stable', os: 'browser', arch: 'n/a', webview: navigator.userAgent.split(') ').pop() ?? '', osVersion: 'Browser', startupNotices: (window as unknown as { __mockStartupNotices?: StartupNotice[] }).__mockStartupNotices ?? [] }; },
     async getRoots() { await delay(); return roots.map((r) => ({ ...r })); },
     async addRoot(path, mode = 'watch') {
       if (roots.some((r) => r.path === path)) throw err('root_exists', `root already registered: ${path}`);
@@ -251,10 +280,11 @@ export function createMockBackend(): Backend {
       // is out of reach fails. One that is held offline over an empty folder (its projects
       // kept) is scanned, which is the user saying that the projects are gone.
       if (r.status === 'offline') {
-        if (!r.last_error?.startsWith('folder is empty')) throw err('root_offline', `root is offline: ${r.path}`);
+        if (r.last_error_kind !== 'empty') throw err('root_offline', `root is offline: ${r.path}`);
         for (let k = projects.length - 1; k >= 0; k--) if (projects[k]!.root_id === id) projects.splice(k, 1);
         r.status = 'online';
         r.last_error = null;
+        r.last_error_kind = null;
       }
       const n = projects.filter((p) => p.root_id === id).length;
       for (let i = 1; i <= 5; i++) { await delay(60); listeners.scan.forEach((cb) => cb({ root_id: id, projects_found: Math.round((n * i) / 5) })); }
@@ -600,6 +630,8 @@ export function createMockBackend(): Backend {
         if (job) jobs.push(job);
         if (jobs.length >= limit) break;
       }
+      // tests change a file while its job is out: window.__mockAfterThumbQueue(jobs)
+      (window as unknown as { __mockAfterThumbQueue?: (jobs: ThumbJob[]) => void }).__mockAfterThumbQueue?.(jobs.map((j) => ({ ...j })));
       return jobs;
     },
     async thumbStats() {
@@ -608,8 +640,11 @@ export function createMockBackend(): Backend {
       const f = withSource.filter((p) => !p.thumb && failed.has(p.id)).length;
       return { pending: withSource.length - done - f, done, failed: f };
     },
-    async storeThumbnail(projectId, png) {
+    async storeThumbnail(job, png) {
+      const projectId = job.project_id;
       const p = find(projectId);
+      // tests read which results were turned away: window.__mockThumbDiscards
+      if (!jobIsCurrent(p, job)) { const w = window as unknown as { __mockThumbDiscards?: string[] }; (w.__mockThumbDiscards ??= []).push(projectId); return null; }
       const key = `${projectId.replace(/[^a-z0-9]/gi, '_')}.png`;
       thumbs.set(key, png);
       p.thumb = key;
@@ -617,7 +652,7 @@ export function createMockBackend(): Backend {
       return key;
     },
     async storeEmbeddedThumbnail(projectId) { throw err('not_allowed', `${projectId}: no embedded preview in browser mode`); },
-    async thumbnailFailed(projectId) { failed.add(projectId); },
+    async thumbnailFailed(job) { if (!jobIsCurrent(find(job.project_id), job)) return false; failed.add(job.project_id); return true; },
     async readThumbnail(key) { const b = thumbs.get(key); if (!b) throw err('not_found', key); return b.slice(0); },
     // VIEW-8: one preview per model file; the project's own rendering stands in for its source file
     async fileThumbs(projectId) {
@@ -862,7 +897,9 @@ export function createMockBackend(): Backend {
       const vocabulary = new Set(projects.flatMap((x) => x.tags));
       const words = folder.split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2).map((w) => w.toLowerCase());
       const tags = [...new Set([...words, 'mock'])];
-      const docs = p.files.filter((f) => f.kind === 'document' && /readme|license|notes/i.test(f.name)).slice(0, 2).map((f) => f.rel_path);
+      // as the engine (#138): README and license text only, READMEs first
+      const rank = (name: string) => (/^readme[^.]*(\.(md|txt))?$/i.test(name) ? 0 : /^(license|licence|copying)[^.]*(\.(md|txt))?$/i.test(name) ? 1 : -1);
+      const docs = p.files.filter((f) => rank(f.name) >= 0).sort((a, b) => rank(a.name) - rank(b.name)).slice(0, 2).map((f) => f.rel_path);
       const s: MetadataSuggestion = {
         title: folder.split(/[^\p{L}\p{N}]+/u).filter(Boolean).map((w) => w[0]!.toUpperCase() + w.slice(1)).join(' '),
         creator: 'Mock Creator',
@@ -872,7 +909,7 @@ export function createMockBackend(): Backend {
         new_tags: tags.filter((t) => !vocabulary.has(t)),
         model: 'mock',
         cached: false,
-        sent: { thumbnail: !!p.thumb, files: p.files.length, documents: docs, sidecar: p.has_sidecar },
+        sent: { thumbnail: !!p.thumb, files: p.files.length, documents: docs, sidecar: p.has_sidecar, vocabulary: vocabulary.size },
       };
       aiCache.set(key, s);
       return s;

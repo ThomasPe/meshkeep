@@ -11,8 +11,8 @@ use crate::hints;
 use crate::import::{self, ImportItem, ImportProgress, ImportReport, ImportRequest, InboxFile};
 use crate::index::{FileState, Index, ThumbSourceState};
 use crate::model::{
-    Facets, FileEntry, FileKind, FileThumb, FolderNode, LibraryRoot, ListQuery, Project, ProjectSummary, RootStatus, ScanReport,
-    ScanSummary, Sidecar, SidecarStamp, SyncMode, TagCount, ThumbJob, ThumbLocation, ThumbSource, ThumbStats,
+    Facets, FileEntry, FileKind, FileThumb, FolderNode, LibraryRoot, ListQuery, Project, ProjectSummary, RootProblem, RootStatus,
+    ScanReport, ScanSummary, Sidecar, SidecarStamp, SyncMode, TagCount, ThumbJob, ThumbLocation, ThumbSource, ThumbStats,
 };
 use crate::packed::{self, Located};
 use crate::roots::RootsStore;
@@ -305,6 +305,17 @@ impl ScanJob {
 /// Where "use this view as preview" saves its picture inside a project (VIEW-4).
 pub const VIEW_PREVIEW_REL: &str = ".meshkeep/preview.png";
 
+/// Something the engine repaired by itself when it started, for the window to say (#135).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StartupNotice {
+    /// One of the app's own files (`roots.json`, ...) could not be read. The app started
+    /// from that file's defaults; its content is kept next to it under the name `kept`.
+    StoreReset { file: String, kept: String },
+    /// The index was damaged and has been made again; every folder is read anew.
+    IndexRebuilt,
+}
+
 pub struct Engine {
     data_dir: PathBuf,
     roots: RootsStore,
@@ -324,6 +335,9 @@ pub struct Engine {
     /// Roots in watch mode whose folder cannot be watched, with the note shown for them
     /// (`set_watch_error`). Kept apart from `last_error` because a good scan does not end it.
     watch_errors: HashMap<String, String>,
+    startup_notices: Vec<StartupNotice>,
+    /// The index was made again at this start: it is empty until every root has been read.
+    index_rebuilt: bool,
 }
 
 /// A stand-in for the network, see `Engine::set_page_fetcher`.
@@ -338,16 +352,47 @@ impl Engine {
     pub fn open(data_dir: &Path) -> Result<Engine> {
         std::fs::create_dir_all(data_dir).map_err(crate::error::io_err(data_dir))?;
         let roots = RootsStore::open(data_dir)?;
-        let index = Index::open(&data_dir.join("index.sqlite"))?;
         let collections = CollectionsStore::open(data_dir)?;
         let settings = SettingsStore::open(data_dir)?;
+        // What had to be repaired to get here (#135); the window says it once.
+        let mut startup_notices: Vec<StartupNotice> = [
+            ("roots.json", roots.set_aside()),
+            ("collections.json", collections.set_aside()),
+            ("settings.json", settings.set_aside()),
+        ]
+        .into_iter()
+        .filter_map(|(file, kept)| {
+            Some(StartupNotice::StoreReset {
+                file: file.to_string(),
+                kept: kept?.to_string(),
+            })
+        })
+        .collect();
+        let index_path = data_dir.join("index.sqlite");
+        // Without the list of folders the index describes projects of roots nobody knows any
+        // more; it is a cache, so it starts empty with them.
+        if roots.set_aside().is_some() {
+            Index::discard(&index_path)?;
+        }
+        let (mut index, index_rebuilt) = Index::open_or_rebuild(&index_path)?;
+        if index_rebuilt {
+            startup_notices.push(StartupNotice::IndexRebuilt);
+        }
+        // the index copies the favorites from the file that starts empty now
+        if collections.set_aside().is_some() {
+            index.clear_favorites()?;
+        }
         let scan_opts = ScanOptions {
             ignore: settings.get().ignore.clone(),
             container_dirs: settings.get().container_dirs.clone(),
         };
         // copies of packed entries handed to other programs in the last session (LIB-9)
         let _ = std::fs::remove_dir_all(data_dir.join(OPENED_DIR));
-        // previews of projects and files that are gone since (deleted, moved, renamed)
+        // previews of projects and files that are gone since (deleted, moved, renamed); the
+        // records of projects that are gone go first, or their pictures would stay for good
+        if let Err(e) = index.prune_thumbs() {
+            tracing::warn!("thumbnail records of removed projects stay: {e}");
+        }
         if let Ok(keys) = index.thumb_keys() {
             thumbs::sweep(data_dir, &keys.into_iter().map(|(_, key)| key).collect());
         }
@@ -364,7 +409,15 @@ impl Engine {
             page_override: None,
             image_override: None,
             watch_errors: HashMap::new(),
+            startup_notices,
+            index_rebuilt,
         })
+    }
+
+    /// What the engine repaired to start: a store file it could not read, an index it had
+    /// to build again. Empty on a normal start.
+    pub fn startup_notices(&self) -> &[StartupNotice] {
+        &self.startup_notices
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -992,8 +1045,8 @@ impl Engine {
         ai::provider_for(self.ai_settings(), key)
     }
 
-    /// Collects the inputs for a suggestion (thumbnail, file list, README text, sidecar, tag
-    /// vocabulary) and looks the answer up in the cache. Fast; runs under the engine lock.
+    /// Collects the inputs for a suggestion (thumbnail, file list, README and license text,
+    /// sidecar, tag vocabulary) and looks the answer up in the cache. Fast; runs under the engine lock.
     pub fn ai_prepare_suggestion(&self, project_id: &str) -> Result<PreparedSuggestion> {
         let p = self.online_project(project_id)?;
         let dir = self.project_dir(&p)?;
@@ -1110,7 +1163,7 @@ impl Engine {
         let note = if stays { None } else { self.watch_errors.remove(id) };
         self.roots.update(id, |r| {
             if note.is_some() && r.last_error == note {
-                r.last_error = None;
+                r.clear_problem();
             }
             r.mode = mode;
             if let Some(s) = poll_interval_secs {
@@ -1190,12 +1243,12 @@ impl Engine {
     }
 
     /// Marks a root offline and keeps its projects (LIB-5).
-    fn keep_offline(&mut self, id: &str, path: PathBuf, message: String) -> EngineError {
+    fn keep_offline(&mut self, id: &str, path: PathBuf, kind: RootProblem, message: String) -> EngineError {
         let marked = self
             .roots
             .update(id, |r| {
                 r.status = RootStatus::Offline;
-                r.last_error = Some(message);
+                r.set_problem(Some(kind), message);
             })
             .and_then(|_| self.index.mark_root_offline(id, true));
         match marked {
@@ -1212,10 +1265,10 @@ impl Engine {
             Ok(o) => o,
             Err(EngineError::RootOffline(p)) => {
                 let message = format!("folder not reachable: {}", p.display());
-                return Err(self.keep_offline(id, p, message));
+                return Err(self.keep_offline(id, p, RootProblem::Unreachable, message));
             }
             Err(e) => {
-                self.roots.update(id, |r| r.last_error = Some(e.to_string()))?;
+                self.roots.update(id, |r| r.set_problem(None, e.to_string()))?;
                 return Err(e);
             }
         };
@@ -1224,7 +1277,7 @@ impl Engine {
         // the rest (LIB-5).
         if !root.path.is_dir() {
             let message = format!("folder not reachable: {}", root.path.display());
-            return Err(self.keep_offline(id, root.path.clone(), message));
+            return Err(self.keep_offline(id, root.path.clone(), RootProblem::Unreachable, message));
         }
         // A share that is not mounted leaves its mount point behind: a folder that exists and
         // is empty. No scan the app runs by itself takes that for "every project was deleted":
@@ -1237,7 +1290,7 @@ impl Engine {
                 "folder is empty: {} (a share that is not connected?); rescan it if the projects are gone",
                 root.path.display()
             );
-            return Err(self.keep_offline(id, root.path.clone(), message));
+            return Err(self.keep_offline(id, root.path.clone(), RootProblem::Empty, message));
         }
         // A folder that may still be a download bundle (its `files/` could not be listed)
         // keeps the project the index has there, and with it what lies below: a folder
@@ -1316,7 +1369,10 @@ impl Engine {
             r.status = RootStatus::Online;
             r.last_scan_at = Some(OffsetDateTime::now_utc());
             r.last_scan = Some(summary);
-            r.last_error = watch_error;
+            match watch_error {
+                Some(m) => r.set_problem(Some(RootProblem::NotWatched), m),
+                None => r.clear_problem(),
+            }
         })?;
         Ok(ScanReport {
             root_id: id.to_string(),
@@ -1400,7 +1456,14 @@ impl Engine {
     /// while it runs, so what was moved, renamed or deleted while the app was closed stays in
     /// the index until something else triggers a scan. Polled roots come due on their own
     /// (`poll_due`), and a manual root is scanned when the user says so.
+    ///
+    /// After a start that had to make the index again it is every root, whatever its mode:
+    /// the index is empty, and a library that stays empty until the user finds "Rescan" would
+    /// look like their projects are gone (#135).
     pub fn roots_to_catch_up(&self) -> Vec<String> {
+        if self.index_rebuilt {
+            return self.roots.list().iter().map(|r| r.id.clone()).collect();
+        }
         self.watched_roots().into_iter().map(|(id, _)| id).collect()
     }
 
@@ -1463,7 +1526,7 @@ impl Engine {
 
     /// Records a sync problem the shell noticed (e.g. the watcher could not start on a share).
     pub fn set_root_error(&mut self, id: &str, message: &str) -> Result<LibraryRoot> {
-        self.roots.update(id, |r| r.last_error = Some(message.to_string()))
+        self.roots.update(id, |r| r.set_problem(None, message.to_string()))
     }
 
     /// Records that a root in watch mode cannot be watched (`Some`, with the note to show),
@@ -1482,11 +1545,11 @@ impl Engine {
             return self.root(id);
         }
         self.roots.update(id, |r| match message {
-            Some(m) => r.last_error = Some(m.to_string()),
+            Some(m) => r.set_problem(Some(RootProblem::NotWatched), m.to_string()),
             // only the note itself is taken back: another problem recorded since stays
             None => {
                 if before.is_some() && r.last_error == before {
-                    r.last_error = None;
+                    r.clear_problem();
                 }
             }
         })
@@ -2019,6 +2082,37 @@ impl Engine {
     pub fn thumbnail_failed(&mut self, project_id: &str, reason: &str) -> Result<()> {
         let src = self.thumb_source_now(project_id)?;
         self.index.set_thumb(project_id, &src, None, Some(reason))
+    }
+
+    /// Whether the project's source is still the file `job` was handed out for: same file,
+    /// same size, same time.
+    fn job_is_current(&self, job: &ThumbJob) -> Result<bool> {
+        Ok(self
+            .index
+            .thumb_source(&job.project_id)?
+            .is_some_and(|now| now.rel_path == job.rel_path && now.size == job.size && now.modified == job.modified))
+    }
+
+    /// `store_thumbnail` for a job of the queue (`thumbnail_queue`): the picture was made from
+    /// the file as the job described it. `None`, and nothing stored, when the source has
+    /// changed since or is another file now: the picture shows the old model, and recorded
+    /// against the new size and time it would count as up to date and stay (#124). The
+    /// project is still in the queue then, with a job for what is there now.
+    pub fn store_thumbnail_of(&mut self, job: &ThumbJob, png: &[u8]) -> Result<Option<String>> {
+        if !self.job_is_current(job)? {
+            return Ok(None);
+        }
+        self.store_thumbnail(&job.project_id, png).map(Some)
+    }
+
+    /// `thumbnail_failed` for a job of the queue; `false`, and nothing recorded, when the
+    /// source has changed since (see `store_thumbnail_of`): the new file may well render.
+    pub fn thumbnail_failed_of(&mut self, job: &ThumbJob, reason: &str) -> Result<bool> {
+        if !self.job_is_current(job)? {
+            return Ok(false);
+        }
+        self.thumbnail_failed(&job.project_id, reason)?;
+        Ok(true)
     }
 
     /// Drops one project's thumbnail (PNG in either location, or the recorded failure) so

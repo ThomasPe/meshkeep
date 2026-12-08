@@ -21,6 +21,11 @@ Object.assign(process.env, {
   MESHKEEP_PICK_FILES: [path.join(root, 'fixtures/import/Cable Clip.zip'), path.join(root, 'fixtures/import/loose_hook.stl')].join(';'),
   MESHKEEP_E2E_DATA_DIR: dataDir,
   MESHKEEP_E2E_FIXTURE: fixture,
+  MESHKEEP_E2E_APP: app,
+  // Test mode leaves the single-instance guard off (a test run next to the installed app
+  // would end at once); this suite tests the guard, so it is on here (#134). Close an
+  // installed Meshkeep before running the suite locally.
+  MESHKEEP_SINGLE_INSTANCE: '1',
 });
 
 export const config: WebdriverIO.Config = {

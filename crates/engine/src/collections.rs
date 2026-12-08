@@ -3,11 +3,10 @@
 //! (`root_id:rel_path`), so the file stays valid when a root is remounted elsewhere.
 //! Rewritten atomically; unknown keys survive a round trip.
 
-use crate::error::{io_err, EngineError, Result};
+use crate::error::{EngineError, Result};
 use crate::model::ListQuery;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// An ordered, user-curated set of projects (NAV-7).
@@ -66,17 +65,24 @@ fn clean_name(name: &str) -> Result<String> {
 pub struct CollectionsStore {
     path: PathBuf,
     file: CollectionsFile,
+    /// `collections.json` did not parse at start: the name its content was kept under.
+    set_aside: Option<String>,
 }
 
 impl CollectionsStore {
     pub fn open(data_dir: &Path) -> Result<CollectionsStore> {
         let path = data_dir.join("collections.json");
-        let file = match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|e| EngineError::Serde(format!("collections.json: {e}")))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => CollectionsFile::default(),
-            Err(e) => return Err(EngineError::Io { path, source: e }),
-        };
-        Ok(CollectionsStore { path, file })
+        let store = crate::fsutil::read_store::<CollectionsFile>(&path)?;
+        Ok(CollectionsStore {
+            path,
+            file: store.value,
+            set_aside: store.set_aside,
+        })
+    }
+
+    /// See `fsutil::read_store`: `Some` when the file was broken and the store starts empty.
+    pub fn set_aside(&self) -> Option<&str> {
+        self.set_aside.as_deref()
     }
 
     // ---- favorites --------------------------------------------------------------------
@@ -295,15 +301,14 @@ impl CollectionsStore {
 
     fn save(&self) -> Result<()> {
         let text = serde_json::to_string_pretty(&self.file).map_err(|e| EngineError::Serde(e.to_string()))?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, text).map_err(io_err(&tmp))?;
-        fs::rename(&tmp, &self.path).map_err(io_err(&self.path))
+        crate::fsutil::write_atomic(&self.path, &self.path.with_extension("json.tmp"), text.as_bytes())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn favorites_roundtrip_and_preserve_unknown_keys() {

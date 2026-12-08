@@ -1,7 +1,7 @@
 //! End-to-end engine flow on a temporary library: add root, scan, list, edit metadata
 //! (lazy sidecar creation, conflict detection), offline handling.
 
-use meshkeep_engine::model::{ListQuery, SidecarState, SyncMode};
+use meshkeep_engine::model::{ListQuery, RootProblem, SidecarState, SyncMode};
 use meshkeep_engine::{Engine, EngineError, PromoteItem, UpdateMetadata};
 use std::fs;
 use std::path::Path;
@@ -112,6 +112,7 @@ fn add_scan_edit_conflict_offline() {
     let roots = engine.roots().unwrap();
     assert_eq!(roots[0].status, meshkeep_engine::model::RootStatus::Offline);
     assert!(matches!(engine.scan_root(&root.id, |_| {}), Err(EngineError::RootOffline(_))));
+    assert_eq!(engine.root(&root.id).unwrap().last_error_kind, Some(RootProblem::Unreachable));
     let still = engine.list_projects(&ListQuery::default()).unwrap();
     assert_eq!(still.len(), 2);
     assert!(still.iter().all(|p| p.offline));
@@ -122,6 +123,7 @@ fn add_scan_edit_conflict_offline() {
     fs::rename(&moved, lib.path()).unwrap();
     engine.roots().unwrap();
     engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(engine.root(&root.id).unwrap().last_error_kind, None, "a good scan ends it");
     assert!(engine.list_projects(&ListQuery::default()).unwrap().iter().all(|p| !p.offline));
 
     // traversal guard
@@ -456,6 +458,11 @@ fn scan_status_and_creator_filter() {
     assert!(r.last_error.is_none());
     engine.set_root_error(&root.id, "cannot watch").unwrap();
     assert_eq!(engine.root(&root.id).unwrap().last_error.as_deref(), Some("cannot watch"));
+    assert_eq!(
+        engine.root(&root.id).unwrap().last_error_kind,
+        None,
+        "a message without a kind of its own"
+    );
     engine.scan_root(&root.id, |_| {}).unwrap();
     assert!(engine.root(&root.id).unwrap().last_error.is_none(), "a good scan clears the error");
 
@@ -469,9 +476,12 @@ fn scan_status_and_creator_filter() {
         Some("cannot watch for changes"),
         "kept through a good scan"
     );
+    // #154: the window words this one itself, so it comes with its kind, through the scan too
+    let kind = |engine: &Engine| engine.root(&root.id).unwrap().last_error_kind;
+    assert_eq!(kind(&engine), Some(RootProblem::NotWatched));
     // a watcher that starts takes it back
     engine.set_watch_error(&root.id, None).unwrap();
-    assert_eq!(note(&engine), None);
+    assert_eq!((note(&engine), kind(&engine)), (None, None));
     engine.scan_root(&root.id, |_| {}).unwrap();
     assert_eq!(note(&engine), None, "and it does not come back");
     // so does a change of the mode: the note belonged to the watcher of the old one
@@ -497,6 +507,7 @@ fn scan_status_and_creator_filter() {
     engine.set_root_error(&root.id, "something else").unwrap();
     engine.set_watch_error(&root.id, None).unwrap();
     assert_eq!(note(&engine).as_deref(), Some("something else"));
+    assert_eq!(kind(&engine), None, "the kind went with the message it belonged to");
     engine.scan_root(&root.id, |_| {}).unwrap();
     let by_creator = engine
         .list_projects(&ListQuery {
@@ -1971,6 +1982,7 @@ fn a_root_that_is_gone_or_empty_keeps_its_projects() {
     assert!(listed(&engine).iter().all(|p| p.offline));
     let problem = status(&mut engine).last_error.unwrap_or_default();
     assert!(problem.contains("folder is empty"), "{problem}");
+    assert_eq!(status(&mut engine).last_error_kind, Some(RootProblem::Empty));
     // The roots read the window does after every scan finds a folder it can list. That is
     // not the library being back: the root stays offline, and so do its projects.
     assert_eq!(status(&mut engine).status, RootStatus::Offline);

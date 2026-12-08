@@ -3,12 +3,11 @@
 //! a restart (APP-4). Rewritten atomically; unknown keys survive a round trip.
 
 use crate::ai::AiSettings;
-use crate::error::{io_err, EngineError, Result};
+use crate::error::{EngineError, Result};
 use crate::model::ThumbLocation;
 use crate::scan::{DEFAULT_CONTAINER_DIRS, DEFAULT_IGNORE};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -123,17 +122,24 @@ impl Default for Settings {
 pub struct SettingsStore {
     path: PathBuf,
     settings: Settings,
+    /// `settings.json` did not parse at start: the name its content was kept under.
+    set_aside: Option<String>,
 }
 
 impl SettingsStore {
     pub fn open(data_dir: &Path) -> Result<SettingsStore> {
         let path = data_dir.join("settings.json");
-        let settings = match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|e| EngineError::Serde(format!("settings.json: {e}")))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
-            Err(e) => return Err(EngineError::Io { path, source: e }),
-        };
-        Ok(SettingsStore { path, settings })
+        let store = crate::fsutil::read_store::<Settings>(&path)?;
+        Ok(SettingsStore {
+            path,
+            settings: store.value,
+            set_aside: store.set_aside,
+        })
+    }
+
+    /// See `fsutil::read_store`: `Some` when the file was broken and the defaults apply.
+    pub fn set_aside(&self) -> Option<&str> {
+        self.set_aside.as_deref()
     }
 
     pub fn get(&self) -> &Settings {
@@ -146,9 +152,7 @@ impl SettingsStore {
         let mut next = self.settings.clone();
         f(&mut next);
         let text = serde_json::to_string_pretty(&next).map_err(|e| EngineError::Serde(e.to_string()))?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, text).map_err(io_err(&tmp))?;
-        fs::rename(&tmp, &self.path).map_err(io_err(&self.path))?;
+        crate::fsutil::write_atomic(&self.path, &self.path.with_extension("json.tmp"), text.as_bytes())?;
         self.settings = next;
         Ok(&self.settings)
     }
@@ -157,6 +161,7 @@ impl SettingsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn roundtrip_defaults_and_unknown_keys() {

@@ -135,8 +135,8 @@ export function ImageGallery({ project, files, pictures = [], offline }: { proje
               {url ? <img src={url} alt={current?.name ?? ''} className="absolute inset-0 m-auto max-h-full max-w-full object-contain" data-testid="lightbox-img" /> : <ImageIcon className="size-10 opacity-60" />}
               {images.length > 1 && (
                 <>
-                  <button type="button" aria-label="previous" className={cn('absolute left-3 top-1/2 -translate-y-1/2 rounded-full bg-white/15 p-2 hover:bg-white/30')} onClick={() => setIndex((i) => (i === null ? i : (i - 1 + images.length) % images.length))}><ChevronLeft /></button>
-                  <button type="button" aria-label="next" className={cn('absolute right-3 top-1/2 -translate-y-1/2 rounded-full bg-white/15 p-2 hover:bg-white/30')} onClick={() => setIndex((i) => (i === null ? i : (i + 1) % images.length))} data-testid="lightbox-next"><ChevronRight /></button>
+                  <button type="button" aria-label={t('project.previousImage')} className={cn('absolute left-3 top-1/2 -translate-y-1/2 rounded-full bg-white/15 p-2 hover:bg-white/30')} onClick={() => setIndex((i) => (i === null ? i : (i - 1 + images.length) % images.length))}><ChevronLeft /></button>
+                  <button type="button" aria-label={t('project.nextImage')} className={cn('absolute right-3 top-1/2 -translate-y-1/2 rounded-full bg-white/15 p-2 hover:bg-white/30')} onClick={() => setIndex((i) => (i === null ? i : (i + 1) % images.length))} data-testid="lightbox-next"><ChevronRight /></button>
                 </>
               )}
             </div>

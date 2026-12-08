@@ -4,7 +4,8 @@
 //! Rules this crate enforces (see docs/spec):
 //! - The file system and `project.yaml` sidecars are the source of truth; the index is a cache.
 //! - Scanning never writes to a library. Sidecars are created lazily, on the first edit.
-//! - Sidecar writes are atomic (temp file + rename) and refuse to overwrite external changes.
+//! - Sidecar writes are atomic (temp file, flushed, then renamed) and refuse to overwrite
+//!   external changes.
 //! - A missing root is reported as offline; its projects are never deleted from the index.
 
 pub mod ai;
@@ -14,6 +15,7 @@ pub mod conventions;
 pub mod diagnostics;
 pub mod enrich;
 pub mod error;
+mod fsutil;
 pub mod hash;
 pub mod hints;
 pub mod import;
@@ -34,7 +36,7 @@ mod engine;
 pub use engine::{
     BatchFailure, BatchReport, BatchUpdate, CreatorSuggestion, CreatorSuggestions, Deleter, DuplicateGroup, DuplicateKind, DuplicateMember,
     DuplicateReport, Engine, HashProgress, ImportPlan, MoveFilesDest, MoveFilesReport, MoveReport, OrganizeReport, PackProgress,
-    PackReport, PromoteFailure, PromoteItem, PromoteReport, ScanJob, ScanProgress, ScanWalk, SharedFile, UpdateMetadata,
+    PackReport, PromoteFailure, PromoteItem, PromoteReport, ScanJob, ScanProgress, ScanWalk, SharedFile, StartupNotice, UpdateMetadata,
 };
 pub use error::{EngineError, Result};
 pub use lock::SharedEngine;

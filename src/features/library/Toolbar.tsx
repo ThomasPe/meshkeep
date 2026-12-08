@@ -10,14 +10,16 @@ import type { Crumb } from '@/lib/crumbs';
 import { useUi } from '@/lib/store';
 import type { SortKey } from '@/lib/types';
 
-export function Toolbar({ title, crumbs, count, onRescan, scanning, sortLocked, onImport, onSaveSmart, collectionSort }: { title: string; crumbs?: Crumb[]; count: number; onRescan?: () => void; scanning?: boolean; sortLocked?: boolean; onImport?: () => void; onSaveSmart?: () => void; collectionSort?: boolean }) {
+/** `sort` is the order the list on screen has (#130), which is not always the stored one: a
+ * collection keeps its own, and "recently added" has a fixed one (`sortLocked`). */
+export function Toolbar({ title, crumbs, count, onRescan, scanning, sort, onSort, sortLocked, onImport, onSaveSmart, collectionSort }: { title: string; crumbs?: Crumb[]; count: number; onRescan?: () => void; scanning?: boolean; sort: SortKey; onSort: (s: SortKey) => void; sortLocked?: boolean; onImport?: () => void; onSaveSmart?: () => void; collectionSort?: boolean }) {
   const { t } = useTranslation();
-  const { tags, removeTag, text, setText, creator, setCreator, license, setLicense, material, setMaterial, fileType, setFileType, sort, setSort, view, setView, tile, setTile } = useUi();
-  const chips: Array<{ key: string; value: string | null; icon: React.ReactNode; clear: () => void; label: string; upper?: boolean }> = [
-    { key: 'creator', value: creator, icon: <User className="size-3.5" />, clear: () => setCreator(null), label: 'clear creator' },
-    { key: 'license', value: license, icon: <Scale className="size-3.5" />, clear: () => setLicense(null), label: 'clear license' },
-    { key: 'material', value: material, icon: <Layers className="size-3.5" />, clear: () => setMaterial(null), label: 'clear material' },
-    { key: 'filetype', value: fileType, icon: <FileBox className="size-3.5" />, clear: () => setFileType(null), label: 'clear file type', upper: true },
+  const { tags, removeTag, text, setText, creator, setCreator, license, setLicense, material, setMaterial, fileType, setFileType, view, setView, tile, setTile } = useUi();
+  const chips: Array<{ key: string; value: string | null; icon: React.ReactNode; clear: () => void; upper?: boolean }> = [
+    { key: 'creator', value: creator, icon: <User className="size-3.5" />, clear: () => setCreator(null) },
+    { key: 'license', value: license, icon: <Scale className="size-3.5" />, clear: () => setLicense(null) },
+    { key: 'material', value: material, icon: <Layers className="size-3.5" />, clear: () => setMaterial(null) },
+    { key: 'filetype', value: fileType, icon: <FileBox className="size-3.5" />, clear: () => setFileType(null), upper: true },
   ];
   return (
     <div className="flex flex-wrap items-center gap-2 px-5 pb-2 pt-3.5" data-testid="toolbar">
@@ -28,18 +30,18 @@ export function Toolbar({ title, crumbs, count, onRescan, scanning, sortLocked, 
       <span className="text-sm font-semibold text-muted-foreground tabular" data-testid="result-count">{count}</span>
       {tags.map((tag) => (
         <span key={tag} className="inline-flex h-8 items-center gap-1.5 rounded-full bg-accent px-3 text-[13px] font-bold text-accent-foreground" data-testid="tag-chip">
-          {tag}<button type="button" aria-label={`remove ${tag}`} onClick={() => removeTag(tag)} className="rounded-full p-0.5 opacity-70 hover:bg-black/10 hover:opacity-100"><X className="size-3.5" /></button>
+          {tag}<button type="button" aria-label={t('common.removeNamed', { name: tag })} onClick={() => removeTag(tag)} className="rounded-full p-0.5 opacity-70 hover:bg-black/10 hover:opacity-100"><X className="size-3.5" /></button>
         </span>
       ))}
       {chips.filter((c) => c.value).map((c) => (
-        <span key={c.key} className="inline-flex h-8 items-center gap-1.5 rounded-full bg-accent px-3 text-[13px] font-bold text-accent-foreground" data-testid={`${c.key}-chip`}>{c.icon}{c.upper ? c.value!.toUpperCase() : c.value}<button type="button" aria-label={c.label} onClick={c.clear} className="rounded-full p-0.5 opacity-70 hover:bg-black/10 hover:opacity-100"><X className="size-3.5" /></button></span>
+        <span key={c.key} className="inline-flex h-8 items-center gap-1.5 rounded-full bg-accent px-3 text-[13px] font-bold text-accent-foreground" data-testid={`${c.key}-chip`}>{c.icon}{c.upper ? c.value!.toUpperCase() : c.value}<button type="button" aria-label={t('common.removeNamed', { name: c.value })} onClick={c.clear} className="rounded-full p-0.5 opacity-70 hover:bg-black/10 hover:opacity-100"><X className="size-3.5" /></button></span>
       ))}
       {text && (
-        <span className="inline-flex h-8 items-center gap-1.5 rounded-full bg-accent px-3 text-[13px] font-bold text-accent-foreground">“{text}”<button type="button" aria-label="clear search" onClick={() => setText('')} className="rounded-full p-0.5 opacity-70 hover:bg-black/10 hover:opacity-100"><X className="size-3.5" /></button></span>
+        <span className="inline-flex h-8 items-center gap-1.5 rounded-full bg-accent px-3 text-[13px] font-bold text-accent-foreground">“{text}”<button type="button" aria-label={t('library.clearSearch')} onClick={() => setText('')} className="rounded-full p-0.5 opacity-70 hover:bg-black/10 hover:opacity-100"><X className="size-3.5" /></button></span>
       )}
       <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
         {onSaveSmart && <Button variant="outline" size="sm" onClick={onSaveSmart} data-testid="save-smart" title={t('collections.saveSmartHint')}><Sparkles />{t('collections.saveSmart')}</Button>}
-        <Select value={sortLocked ? 'added' : sort} onValueChange={(v) => setSort(v as SortKey)} disabled={sortLocked}>
+        <Select value={sort} onValueChange={(v) => onSort(v as SortKey)} disabled={sortLocked}>
           <SelectTrigger size="sm" data-testid="sort" className="max-w-[220px]"><span className="hidden text-muted-foreground xl:inline">{t('library.sort')}</span><SelectValue /></SelectTrigger>
           <SelectContent>
             {collectionSort && <SelectItem value="collection">{t('library.sortCollection')}</SelectItem>}
@@ -50,7 +52,7 @@ export function Toolbar({ title, crumbs, count, onRescan, scanning, sortLocked, 
             <SelectItem value="size">{t('library.sortSize')}</SelectItem>
           </SelectContent>
         </Select>
-        <ToggleGroup type="single" value={view} onValueChange={(v) => v && setView(v as 'grid' | 'list')} aria-label="view">
+        <ToggleGroup type="single" value={view} onValueChange={(v) => v && setView(v as 'grid' | 'list')} aria-label={t('library.viewMode')}>
           <ToggleGroupItem value="grid" data-testid="view-grid"><LayoutGrid />{t('library.grid')}</ToggleGroupItem>
           <ToggleGroupItem value="list" data-testid="view-list"><List />{t('library.list')}</ToggleGroupItem>
         </ToggleGroup>

@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import type { ScanState } from '@/App';
 import { Button } from '@/components/ui/button';
 import { useImport } from '@/features/import/useImport';
-import { CollectionDialogs, useCollectionDialog } from '@/features/library/CollectionDialogs';
+import { useCollectionDialog } from '@/features/library/CollectionDialogs';
 import { CreatorSuggestionsView } from '@/features/library/CreatorSuggestionsView';
 import { DuplicatesView } from '@/features/library/DuplicatesView';
 import { InboxView } from '@/features/library/InboxView';
@@ -15,11 +15,12 @@ import { ProjectList } from '@/features/library/ProjectList';
 import { SourceUpdateDialog } from '@/features/library/SourceUpdateDialog';
 import { Toolbar } from '@/features/library/Toolbar';
 import { useLibraryActions } from '@/features/library/useLibraryActions';
+import { projectActionItems, type ProjectActionId } from '@/features/library/projectActions';
 import { useProjectActions } from '@/features/library/useProjectActions';
 import { folderCrumbs } from '@/lib/crumbs';
 import { reportError } from '@/lib/errors';
 import { useHotkeys } from '@/lib/hotkeys';
-import { useAddToCollection, useCollections, useFacets, useProjects, useReorderCollection, useRoots, useSmartCollections, useSmartProjects, useTagCounts } from '@/lib/queries';
+import { useCollections, useFacets, useProjects, useReorderCollection, useRoots, useSmartCollections, useSmartProjects, useTagCounts } from '@/lib/queries';
 import { navigate } from '@/lib/router';
 import { useUi } from '@/lib/store';
 import type { ListQuery } from '@/lib/types';
@@ -39,7 +40,7 @@ export const separatorClass = 'group relative w-1 shrink-0 bg-transparent transi
 
 export function LibraryPage({ scanning, onScanEnd }: { scanning: ScanState; onScanEnd: (rootId: string) => void }) {
   const { t } = useTranslation();
-  const { filter, tags, text, creator, license, material, fileType, sort, view, tile, selected, select, toggleTag, clearFilters, setSort } = useUi();
+  const { filter, tags, text, creator, license, material, fileType, sort, collectionSort, view, tile, selected, select, toggleTag, clearFilters, setSort, setCollectionSort } = useUi();
   const roots = useRoots();
   const collections = useCollections();
   const smart = useSmartCollections();
@@ -48,14 +49,16 @@ export function LibraryPage({ scanning, onScanEnd }: { scanning: ScanState; onSc
   const smartId = filter.kind === 'smart' ? filter.id : null;
   const { actions, dialogs } = useProjectActions({ collectionId });
   const reorder = useReorderCollection();
-  const addTo = useAddToCollection();
   const openCollectionDialog = useCollectionDialog((s) => s.open);
   const pickImport = useImport((s) => s.pick);
   const groupRef = useRef<HTMLDivElement | null>(null);
   const panels = useMemo(() => loadPanels<PanelPx>(LAYOUT_KEY), []);
 
   const rootScoped = filter.kind === 'root' || filter.kind === 'folder' || filter.kind === 'inbox';
-  const effectiveSort = filter.kind === 'recent' ? 'added' : filter.kind === 'collection' ? (sort === 'collection' || sort === 'modified' ? 'collection' : sort) : sort === 'collection' ? 'modified' : sort;
+  // what the list is ordered by, and what the sort control shows (#130): a collection has its
+  // own order, which starts as the manual one; "recently added" is always by date added
+  const effectiveSort = filter.kind === 'recent' ? 'added' : filter.kind === 'collection' ? collectionSort : sort;
+  const onSort = filter.kind === 'collection' ? setCollectionSort : setSort;
   const query = useMemo<ListQuery>(() => ({
     root_id: rootScoped ? filter.rootId : null,
     path_prefix: filter.kind === 'folder' ? filter.path : null,
@@ -72,7 +75,7 @@ export function LibraryPage({ scanning, onScanEnd }: { scanning: ScanState; onSc
   }), [filter, tags, text, creator, license, material, fileType, effectiveSort, rootScoped, collectionId]);
   const special = filter.kind === 'inbox' || filter.kind === 'duplicates' || filter.kind === 'creators';
   const projects = useProjects(special || smartId ? { ...query, limit: 0 } : query);
-  const smartOverrides = useMemo<ListQuery>(() => ({ sort: sort === 'collection' ? 'modified' : sort, text: text || null }), [sort, text]);
+  const smartOverrides = useMemo<ListQuery>(() => ({ sort, text: text || null }), [sort, text]);
   const smartProjects = useSmartProjects(smartId, smartOverrides);
   const tagCounts = useTagCounts(rootScoped ? filter.rootId : null);
   const facets = useFacets(rootScoped ? filter.rootId : null);
@@ -117,34 +120,35 @@ export function LibraryPage({ scanning, onScanEnd }: { scanning: ScanState; onSc
   // focus is in the project area or nowhere, so Delete or Enter in the folder tree or the
   // inspector keeps meaning what it means there.
   const mainRef = useRef<HTMLElement | null>(null);
+  const runAction = (id: ProjectActionId) => {
+    const item = projectActionItems(list.filter((p) => selectedSet.has(p.id)), actions, t).find((a) => a.id === id);
+    if (!item?.run || item.disabled) return false;
+    item.run();
+  };
   const inMain = (e: KeyboardEvent) => e.target === document.body || (e.target instanceof Node && !!mainRef.current?.contains(e.target));
   useHotkeys({
     // every project in view, not only the rows the virtual list has rendered
     selectAll: () => { if (special || list.length === 0) return false; select(list.map((p) => p.id)); },
     clearSelection: (e) => { if (!inMain(e) || selected.length === 0) return false; select([]); },
-    delete: (e) => {
-      if (!inMain(e) || selected.length === 0) return false;
-      if (single) actions.remove(single);
-      else if (selected.length > 1) actions.removeMany(list.filter((p) => selectedSet.has(p.id)));
-      else return false;
-    },
-    rename: (e) => { if (!inMain(e) || !single) return false; actions.rename(single); },
+    // the keys do what the menu entry does, and nothing where that entry is disabled (#132):
+    // an offline project, or one that is a root folder itself
+    delete: (e) => { if (!inMain(e)) return false; return runAction('delete'); },
+    rename: (e) => { if (!inMain(e)) return false; return runAction('rename'); },
     // a focused card, row or button answers Enter itself
     open: (e) => { if (!inMain(e) || !single || (e.target instanceof Element && e.target.closest('a, button, summary, [tabindex]'))) return false; onOpen(single.id); },
   });
-  const saveSmart = () => openCollectionDialog({ kind: 'createSmart', query: { root_id: query.root_id, path_prefix: query.path_prefix, tags: query.tags, text: query.text, favorites: query.favorites, creator, license, material, file_type: fileType, sort: effectiveSort === 'collection' ? 'modified' : effectiveSort } });
+  const saveSmart = () => openCollectionDialog({ kind: 'createSmart', query: { root_id: query.root_id, path_prefix: query.path_prefix, tags: query.tags, text: query.text, favorites: query.favorites, creator, license, material, file_type: fileType, sort } });
   const onReorder = collectionId && effectiveSort === 'collection' ? (ids: string[]) => reorder.mutate({ id: collectionId, order: ids }, { onError: reportError }) : undefined;
 
   return (
     <Group orientation="horizontal" className="h-full" elementRef={groupRef} onLayoutChanged={(l) => savePanels(LAYOUT_KEY, ['inspector'], l, groupRef.current?.clientWidth ?? 0)} data-testid="library">
       {dialogs}
       <SourceUpdateDialog />
-      <CollectionDialogs onCreated={(id, addIds) => { if (addIds?.length) addTo.mutate({ id, projectIds: addIds }, { onError: reportError }); }} />
       <Panel id="main" minSize={360} className="min-w-0">
       {/* the one column never grows past the panel: a wide child (the list's table) scrolls
           inside itself instead of pushing the toolbar and the whole panel sideways (#64) */}
       <main className="grid h-full min-h-0 grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)]" ref={mainRef} data-testid="library-main" data-selected-count={selected.length}>
-        <Toolbar title={filterTitle} crumbs={crumbs} count={special ? 0 : list.length} onRescan={activeRoot && !special ? () => void scan(activeRoot) : undefined} scanning={!!activeRoot && activeRoot in scanning} sortLocked={filter.kind === 'recent' || special} onImport={() => void pickImport()} onSaveSmart={filtered && !special && filter.kind !== 'collection' && filter.kind !== 'smart' ? saveSmart : undefined} collectionSort={filter.kind === 'collection'} />
+        <Toolbar title={filterTitle} crumbs={crumbs} count={special ? 0 : list.length} onRescan={activeRoot && !special ? () => void scan(activeRoot) : undefined} scanning={!!activeRoot && activeRoot in scanning} sort={effectiveSort} onSort={onSort} sortLocked={filter.kind === 'recent' || special} onImport={() => void pickImport()} onSaveSmart={filtered && !special && filter.kind !== 'collection' && filter.kind !== 'smart' ? saveSmart : undefined} collectionSort={filter.kind === 'collection'} />
         {filter.kind === 'creators' ? (
           <CreatorSuggestionsView />
         ) : filter.kind === 'duplicates' ? (
@@ -163,11 +167,11 @@ export function LibraryPage({ scanning, onScanEnd }: { scanning: ScanState; onSc
         ) : view === 'grid' ? (
           <ProjectGrid projects={list} tile={tile} selected={selectedSet} onSelect={onSelect} onToggle={onToggle} onOpen={onOpen} onTag={toggleTag} actions={actions} onReorder={onReorder} />
         ) : (
-          <ProjectList projects={list} selected={selectedSet} sort={effectiveSort} onSort={setSort} onSelect={onSelect} onOpen={onOpen} onTag={toggleTag} actions={actions} />
+          <ProjectList projects={list} selected={selectedSet} sort={effectiveSort} onSort={onSort} onSelect={onSelect} onOpen={onOpen} onTag={toggleTag} actions={actions} />
         )}
       </main>
       </Panel>
-      <Separator className={separatorClass} aria-label="resize inspector" data-testid="resize-inspector" />
+      <Separator className={separatorClass} aria-label={t('common.resizeInspector')} data-testid="resize-inspector" />
       <Panel id="inspector" defaultSize={panels.inspector ?? 320} minSize={260} maxSize={600} className="min-w-0" data-testid="panel-inspector">
         <Inspector selectedIds={selected} visible={list} tagCounts={tagCounts.data ?? []} facets={facets.data} filterTitle={filterTitle} onTag={toggleTag} actions={actions} />
       </Panel>

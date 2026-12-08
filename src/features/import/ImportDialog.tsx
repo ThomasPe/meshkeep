@@ -67,7 +67,7 @@ export function ImportDialog() {
         if (report.projects.length > 0) { setFilter({ kind: 'recent' }); navigate({ page: 'library' }); }
         else if (report.inbox_files > 0) { setFilter({ kind: 'inbox', rootId }); navigate({ page: 'library' }); }
       },
-      onError: (e) => { if (isAppError(e) && (e.code === 'invalid_name' || e.code === 'already_exists')) setError(`${e.message}`); else reportError(e); },
+      onError: (e) => { if (isAppError(e) && (e.code === 'invalid_name' || e.code === 'already_exists')) setError(t(`errors.${e.code}`)); else reportError(e); },
     });
   };
 

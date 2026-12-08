@@ -16,6 +16,11 @@ pub struct RuntimeConfig {
     pub fixture_root: Option<PathBuf>,
     /// Test mode only: `MESHKEEP_AI_MOCK` swaps the hosted AI client for canned answers.
     pub ai_mock: Option<meshkeep_engine::ai::MockMode>,
+    /// Whether a second start hands over to the running app and exits (#134). Always in
+    /// normal use. Off in test mode, whose data is its own: a test run next to the installed
+    /// app would otherwise end at once. `MESHKEEP_SINGLE_INSTANCE=1` turns it on there, for
+    /// the test of the guard itself.
+    pub single_instance: bool,
 }
 
 impl RuntimeConfig {
@@ -30,11 +35,13 @@ impl RuntimeConfig {
         if ai_mock.is_some() && !test_mode {
             log::warn!("MESHKEEP_AI_MOCK ignored outside test mode");
         }
+        let single_instance = !test_mode || std::env::var("MESHKEEP_SINGLE_INSTANCE").is_ok_and(|v| v == "1");
         RuntimeConfig {
             test_mode,
             data_dir_override,
             fixture_root,
             ai_mock: ai_mock.filter(|_| test_mode),
+            single_instance,
         }
     }
 
