@@ -17,7 +17,8 @@ import { Viewer } from '@/features/project/Viewer';
 import { useChooseThumbnail } from '@/features/project/useChooseThumbnail';
 import { folderCrumbs } from '@/lib/crumbs';
 import { formatBytes, initials } from '@/lib/format';
-import { useEmbeddedPictures, useProject, useRoots } from '@/lib/queries';
+import { reportError } from '@/lib/errors';
+import { useEmbeddedPictures, useProject, useReloadProject, useRoots } from '@/lib/queries';
 import { navigate, routeHref } from '@/lib/router';
 import { useFileThumbListing, useFileThumbScope } from '@/lib/thumbs/useFileThumb';
 import { isAppError } from '@/lib/types';
@@ -26,6 +27,7 @@ import { cn } from '@/lib/utils';
 export function ProjectPage({ id }: { id: string }) {
   const { t, i18n } = useTranslation();
   const project = useProject(id);
+  const reloadProject = useReloadProject();
   const pictures = useEmbeddedPictures(project.data);
   useProjectImageCache(project.data?.id ?? null);
   // VIEW-8: one listing of the file previews for the strip under the viewer and the Files tab
@@ -95,7 +97,7 @@ export function ProjectPage({ id }: { id: string }) {
           <TabsContent value="overview" className="mt-4">
             <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(320px,32%)] 2xl:grid-cols-[minmax(0,1fr)_minmax(360px,520px)]">
               <Viewer project={p} files={p.files} offline={p.offline} selected={shown?.projectId === p.id ? shown.rel : null} onSelect={(rel) => setShown({ projectId: p.id, rel })} listing={listing} />
-              <div className="rounded-2xl bg-card p-5 shadow-card"><MetadataForm project={p} onReload={() => void project.refetch()} /></div>
+              <div className="rounded-2xl bg-card p-5 shadow-card"><MetadataForm project={p} onReload={() => { reloadProject(p.id).catch(reportError); }} /></div>
             </div>
           </TabsContent>
           <TabsContent value="files" className="mt-4"><FilesTable projectId={p.id} files={p.files} offline={p.offline} packed={p.packed} listing={listing} onShow={(rel) => { setShown({ projectId: p.id, rel }); setTab('overview'); }} /></TabsContent>

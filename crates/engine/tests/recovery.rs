@@ -169,3 +169,93 @@ fn an_index_with_a_half_done_schema_is_made_again() {
     drop(engine);
     assert!(Engine::open(data.path()).unwrap().startup_notices().is_empty());
 }
+
+/// A page of a table is damaged while the schema page is whole: the file opens, and the
+/// first list query used to fail with "database disk image is malformed" on a start that
+/// looked fine. The pages are read once at start, so this is found there.
+#[test]
+fn an_index_with_a_damaged_data_page_is_made_again() {
+    let (data, _lib, id) = used_once();
+    let index = data.path().join("index.sqlite");
+    let (page_size, root_page) = {
+        let conn = rusqlite::Connection::open(&index).unwrap();
+        // everything in the main file, nothing left in the write-ahead log
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        let size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        let root: i64 = conn
+            .query_row("SELECT rootpage FROM sqlite_master WHERE name = 'files'", [], |r| r.get(0))
+            .unwrap();
+        (size as usize, root as usize)
+    };
+    assert!(root_page > 1, "page 1 is the schema, which stays whole");
+    let mut bytes = fs::read(&index).unwrap();
+    let at = (root_page - 1) * page_size;
+    bytes[at..at + page_size].fill(0xA5);
+    fs::write(&index, bytes).unwrap();
+
+    let mut engine = Engine::open(data.path()).expect("the index is a cache: the app starts");
+    assert_eq!(engine.startup_notices(), [StartupNotice::IndexRebuilt]);
+    let roots = engine.roots().unwrap();
+    assert_eq!(engine.roots_to_catch_up(), [roots[0].id.clone()]);
+    engine.scan_root_as(&roots[0].id, "startup", |_| {}).unwrap();
+    assert_eq!(engine.get_project(&id).unwrap().files.len(), 1, "and the tables can be read");
+}
+
+/// The index knows which roots a scan has read into it. One it has never read is read at the
+/// next start, whatever its mode and without a notice: the index file was deleted, or the
+/// start that should have filled it was cut short after the first root.
+#[test]
+fn a_root_the_index_has_never_read_is_read_at_the_next_start() {
+    let (data, _lib, _id) = used_once();
+    let lib2 = tempfile::tempdir().unwrap();
+    touch(&lib2.path().join("Hook/hook.stl"), 100);
+    let (first, second) = {
+        let mut engine = Engine::open(data.path()).unwrap();
+        assert!(engine.roots_to_catch_up().is_empty(), "a manual root that was read is left alone");
+        let second = engine.add_root(lib2.path(), SyncMode::Manual).unwrap();
+        engine.scan_root(&second.id, |_| {}).unwrap();
+        assert!(engine.roots_to_catch_up().is_empty());
+        (engine.roots().unwrap()[0].id.clone(), second.id)
+    };
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(data.path().join(format!("index.sqlite{suffix}")));
+    }
+
+    let mut engine = Engine::open(data.path()).unwrap();
+    assert!(engine.startup_notices().is_empty(), "a missing index is no damage");
+    assert_eq!(engine.roots_to_catch_up(), [first.clone(), second.clone()]);
+    // the app is closed after the first root
+    engine.scan_root_as(&first, "startup", |_| {}).unwrap();
+    drop(engine);
+
+    let mut engine = Engine::open(data.path()).unwrap();
+    assert_eq!(
+        engine.roots_to_catch_up(),
+        std::slice::from_ref(&second),
+        "the root that was not reached"
+    );
+    engine.scan_root_as(&second, "startup", |_| {}).unwrap();
+    drop(engine);
+
+    let mut engine = Engine::open(data.path()).unwrap();
+    assert!(engine.roots_to_catch_up().is_empty());
+    assert_eq!(engine.list_projects(&ListQuery::default()).unwrap().len(), 2);
+    // a root that is removed takes its mark along: added again, it has not been read
+    engine.remove_root(&second).unwrap();
+    let again = engine.add_root(lib2.path(), SyncMode::Manual).unwrap();
+    assert_eq!(engine.roots_to_catch_up(), [again.id]);
+}
+
+/// An index written before the marks existed has none. Its roots are known by their rows:
+/// an update must not read every manual root of every user once.
+#[test]
+fn an_index_from_before_the_marks_counts_roots_with_projects_as_read() {
+    let (data, _lib, _id) = used_once();
+    {
+        let conn = rusqlite::Connection::open(data.path().join("index.sqlite")).unwrap();
+        conn.execute("DELETE FROM meta", []).unwrap();
+    }
+    let engine = Engine::open(data.path()).unwrap();
+    assert!(engine.startup_notices().is_empty());
+    assert!(engine.roots_to_catch_up().is_empty());
+}

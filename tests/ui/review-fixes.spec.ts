@@ -102,6 +102,10 @@ test('#125: in a smart collection the star answers at once, and an edit that end
   await page.getByTestId('tag-editor').getByTestId('tag').filter({ hasText: 'gridfinity' }).getByRole('button').click();
   await expect(page.getByTestId('result-count')).toHaveText('2');
   await expect(card(page, title)).toHaveCount(0);
+  // and it leaves the selection with the list: the inspector would go on offering Rename
+  // and Delete for a project that is not in view (#132)
+  await expect(page.getByTestId('inspector-title')).toHaveCount(0);
+  await expect(page.getByTestId('status-selected')).toHaveCount(0);
 });
 
 test('#126: a file that cannot be rendered does not keep the previous model on screen', async ({ page }) => {
@@ -198,6 +202,32 @@ test('#129: the form keeps a dismissed conflict in sight instead of asking again
   await expect(page.getByTestId('conflict-dialog')).toHaveCount(0);
   await expect(status).toHaveAttribute('data-state', 'saved', { timeout: 5000 });
   await expect(page.getByTestId('field-creator')).toHaveValue('Someone Else Entirely');
+});
+
+test('#129: a conflict stays open when the file is read again, until the user answers', async ({ page }) => {
+  await openProject(page, 'Robotic Arm v4');
+  const status = page.getByTestId('autosave-status');
+  await page.evaluate((id) => { const w = window as unknown as { __mockTouched?: Set<string> }; (w.__mockTouched ??= new Set()).add(id); }, ARM);
+  await page.getByTestId('field-creator').fill('Mine');
+  await expect(page.getByTestId('conflict-dialog')).toBeVisible({ timeout: 5000 });
+  const saves = () => page.evaluate(() => (window as unknown as { __mockUpdates?: unknown[] }).__mockUpdates?.length ?? 0);
+  const before = await saves();
+
+  // the watcher tells the window about the other program's write a moment later: the
+  // project is read again, with a new stamp and the other program's creator
+  await page.evaluate((id) => (window as unknown as { __mockExternalEdit: (id: string, patch: object) => void }).__mockExternalEdit(id, { creator: 'Theirs', license: 'MIT' }), ARM);
+  await page.waitForTimeout(1800);
+  // that is no answer: the question is still there, and nothing was written over "Theirs"
+  await expect(page.getByTestId('conflict-dialog')).toBeVisible();
+  await expect(status).toHaveAttribute('data-state', 'conflict');
+  expect(await saves()).toBe(before);
+  // what the user typed is kept; the field they did not touch follows the file
+  await expect(page.getByTestId('field-creator')).toHaveValue('Mine');
+
+  await page.getByTestId('conflict-overwrite').click();
+  await expect(page.getByTestId('conflict-dialog')).toHaveCount(0);
+  await expect(status).toHaveAttribute('data-state', 'saved', { timeout: 5000 });
+  await expect(page.getByTestId('field-creator')).toHaveValue('Mine');
 });
 
 test('#130: the sort control always names the order in use, in a collection and outside', async ({ page }) => {

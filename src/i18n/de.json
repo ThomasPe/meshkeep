@@ -683,7 +683,8 @@
     "policyPackedMove": "Gepackte Projekte: Das Archiv selbst wandert in das Projekt.",
     "policyPackedCopy": "Gepackte Projekte: Eine Kopie kommt in das Projekt, das Original bleibt, wo es ist.",
     "donePacked_one": "{{count}} gepackt gelassen",
-    "donePacked_other": "{{count}} gepackt gelassen"
+    "donePacked_other": "{{count}} gepackt gelassen",
+    "errorNamed": "{{name}}: {{problem}}"
   },
   "inbox": {
     "title": "Posteingang",

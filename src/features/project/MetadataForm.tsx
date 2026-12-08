@@ -55,8 +55,11 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
     // the fields the user did not touch follow the file. A form without edits becomes `next`.
     else if (sent.current === null) setForm((f) => merge(from.form, f, next));
     setFailed(null); // the file changed: what failed before may work now
-    // and the form now stands on the file as it is: its edits are saved against the new stamp
-    setConflict(false); setAsking(false);
+    // An open conflict stays open when the file is read again (the watcher does that a moment
+    // after the other program wrote): the question is the user's to answer (rule 2). Ending it
+    // here let auto-save go on with the new stamp and write the user's value over the other
+    // program's in the same field. Another project is another matter.
+    if (p.id !== from.id) { setConflict(false); setAsking(false); }
   }, [p.id, p.sidecar_stamp?.mtime_unix_nanos, p.sidecar_stamp?.size]); // eslint-disable-line react-hooks/exhaustive-deps
   // "reload" after a conflict drops the local edits right away: if the refetch brings the same
   // stamp back, a still-dirty form would auto-save again and show the dialog in a loop
@@ -64,6 +67,8 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
 
   const set = <K extends keyof typeof form>(k: K, v: (typeof form)[K]) => setForm((f) => ({ ...f, [k]: v }));
   const dirty = JSON.stringify(form) !== JSON.stringify(toForm(p));
+  // nothing left to decide: the file now says what the form says
+  useEffect(() => { if (conflict && !dirty) { setConflict(false); setAsking(false); } }, [conflict, dirty]);
 
   // `asked`: the user pressed "retry", so the error is shown even if it was shown before
   const save = (force = false, asked = false) => {

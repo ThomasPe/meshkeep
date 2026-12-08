@@ -402,6 +402,16 @@ pub fn get_project(app: AppHandle, state: State<AppState>, id: String) -> CmdRes
     Ok(project)
 }
 
+/// The project read anew from its folder, index included: what "Reload" after a save
+/// conflict asks for. `get_project` answers from the index, which may not have seen the
+/// other program's change yet (`Engine::reload_project`).
+#[tauri::command(async)]
+pub fn reload_project(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<Project> {
+    let project = { state.engine.lock().unwrap().reload_project(&id)? };
+    let _ = app.emit("project://changed", serde_json::json!({ "projectId": project.id }));
+    Ok(project)
+}
+
 #[tauri::command(async)]
 pub fn tag_counts(state: State<AppState>, root_id: Option<String>) -> CmdResult<Vec<TagCount>> {
     Ok(state.engine.lock().unwrap().tag_counts(root_id.as_deref())?)

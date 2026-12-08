@@ -44,7 +44,8 @@ merged. `docs/store/README.md` has the whole pipeline.
 1. **Scanning never writes.** `project.yaml` is created on the user's first edit only.
 2. **Sidecar writes are atomic and conflict-checked.** Pass the `sidecar_stamp` you read;
    handle `sidecar_conflict` in the UI (reload or overwrite, user's choice; `useSidecarSave`
-   and `SidecarConflictDialog` do it for every save path). Every file the engine owns is
+   and `SidecarConflictDialog` do it for every save path). Reload reads the project from
+   its folder (`reload_project`), not from the index, which may be behind the file. Every file the engine owns is
    written through `fsutil::write_atomic` (temp file, flushed to disk, renamed). The stamp's
    `mtime_unix_nanos` is a decimal string on the wire: as a JSON number it exceeds 2^53 and
    JavaScript rounds it, which made every second save conflict.

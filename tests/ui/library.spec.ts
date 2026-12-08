@@ -449,6 +449,8 @@ test('import: picker opens the staging dialog, proposals are editable, confirm c
   await rows.nth(0).getByTestId('import-name').fill('Projects/Desk/Cable Clips');
   await page.getByTestId('import-confirm').click();
   await expect(page.getByTestId('import-error')).toBeVisible();
+  // with several rows, the error says which one it is about
+  await expect(page.getByTestId('import-error')).toContainText('Projects/Desk/Cable Clips');
   await rows.nth(0).getByTestId('import-name').fill('Cable Clip');
   await page.getByTestId('import-confirm').click();
   await expect(page.getByTestId('import-dialog')).toBeHidden();

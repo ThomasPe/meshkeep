@@ -122,6 +122,7 @@ pub fn run() {
             commands::scan_root,
             commands::list_projects,
             commands::get_project,
+            commands::reload_project,
             commands::tag_counts,
             commands::folder_tree,
             commands::library_stats,

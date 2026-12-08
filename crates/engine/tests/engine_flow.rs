@@ -2858,3 +2858,46 @@ fn a_file_the_app_deleted_is_not_carried_over_when_the_folder_cannot_be_read_aft
     assert_eq!(kit.files.len(), 1);
     assert!(kit.warnings.is_empty(), "{:?}", kit.warnings);
 }
+
+/// "Reload" after a save conflict. `get_project` answers from the index and takes the stamp
+/// from the file: on a root nothing has scanned since, that is the old metadata under the new
+/// stamp, and a save from there passes the stamp check and writes the old values back.
+#[test]
+fn reload_reads_a_project_from_its_folder_not_from_the_index() {
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    touch(&lib.path().join("Vase/vase.stl"), 100);
+    let mut engine = Engine::open(data.path()).unwrap();
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    let id = engine.list_projects(&ListQuery::default()).unwrap()[0].id.clone();
+    let update = |tags: &[&str]| UpdateMetadata {
+        tags: Some(tags.iter().map(|t| t.to_string()).collect()),
+        ..Default::default()
+    };
+    let saved = engine.update_metadata(&id, update(&["one"])).unwrap();
+
+    // another program writes the file; nothing scans
+    let yaml = lib.path().join("Vase/project.yaml");
+    let text = fs::read_to_string(&yaml).unwrap();
+    assert!(text.contains("one"));
+    fs::write(&yaml, text.replace("one", "written-outside")).unwrap();
+
+    let indexed = engine.get_project(&id).unwrap();
+    assert_eq!(indexed.tags, ["one"], "the index has not seen it");
+    assert_ne!(indexed.sidecar_stamp, saved.sidecar_stamp, "while the stamp is the file's");
+
+    let fresh = engine.reload_project(&id).unwrap();
+    assert_eq!(fresh.tags, ["written-outside"]);
+    assert_eq!(fresh.sidecar_stamp, indexed.sidecar_stamp);
+    assert_eq!(engine.get_project(&id).unwrap().tags, ["written-outside"], "and the index follows");
+
+    // a tag added now is added to what is on disk
+    let next = UpdateMetadata {
+        expected_stamp: fresh.sidecar_stamp,
+        ..update(&["written-outside", "mine"])
+    };
+    engine.update_metadata(&id, next).unwrap();
+    let text = fs::read_to_string(&yaml).unwrap();
+    assert!(text.contains("written-outside") && text.contains("mine"), "{text}");
+}

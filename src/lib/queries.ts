@@ -334,6 +334,27 @@ export function useSetAiKey() {
   });
 }
 
+/**
+ * "Reload" after a save conflict (rule 2): reads the project from its folder, not from the
+ * index, so the values on screen are the ones the new stamp belongs to. With the index's
+ * values and the file's stamp, the next save would pass the stamp check and write the old
+ * values over what the other program wrote. Rejects when the folder cannot be read; the
+ * project is then asked for the usual way, so the page does not keep a stale answer.
+ */
+export function useReloadProject() {
+  const qc = useQueryClient();
+  return async (id: string) => {
+    try {
+      const project = await (await getBackend()).reloadProject(id);
+      qc.setQueryData(keys.project(id), project);
+      for (const queryKey of [['projects'], ['smartProjects'], ['tags'], ['facets']]) void qc.invalidateQueries({ queryKey });
+    } catch (e) {
+      void qc.invalidateQueries({ queryKey: keys.project(id) });
+      throw e;
+    }
+  };
+}
+
 /** A suggestion is a read: nothing is written until the user applies it through `useUpdateMetadata`. */
 export function useFetchModelPage() {
   return useMutation({ mutationFn: async (projectId: string) => (await getBackend()).fetchModelPage(projectId) });

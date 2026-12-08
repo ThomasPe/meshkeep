@@ -181,7 +181,10 @@ impl Index {
     /// (#135). A file that is merely in use or cannot be written is not touched; that error
     /// comes back as it is.
     pub fn open_or_rebuild(path: &Path) -> Result<(Index, bool)> {
-        let failed = match Self::open(path) {
+        // A file can open and still be damaged: the schema page is whole, a page of `files` or
+        // `projects` is not, and the first list query fails with "database disk image is
+        // malformed" on a start that looked fine. So the pages are read once here.
+        let failed = match Self::open(path).and_then(|index| index.check().map(|()| index)) {
             Ok(index) => return Ok((index, false)),
             Err(e) if is_damage(&e) => e,
             Err(e) => return Err(e),
@@ -211,6 +214,19 @@ impl Index {
     }
     pub fn open_in_memory() -> Result<Index> {
         Self::init(Connection::open_in_memory()?)
+    }
+
+    /// Reads every page of the file and says whether the tables and their indexes hold
+    /// together (`PRAGMA quick_check`). An error that `is_damage` knows when they do not.
+    fn check(&self) -> Result<()> {
+        let verdict: String = self.conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        if verdict == "ok" {
+            return Ok(());
+        }
+        Err(EngineError::Index(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some(verdict),
+        )))
     }
     fn init(conn: Connection) -> Result<Index> {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
@@ -261,8 +277,40 @@ impl Index {
             // one. Previews extracted before that are forgotten, so they are extracted again.
             conn.execute_batch("DELETE FROM thumbs WHERE project_id IN (SELECT id FROM projects WHERE thumb_kind = 'embedded');")?;
         }
+        // Which roots a scan has read into this file is kept in `meta` (`mark_root_scanned`).
+        // An index from before that knows it by its rows: a root with projects was read.
+        let seeded: bool = conn
+            .query_row("SELECT 1 FROM meta WHERE key = 'scan_marks'", [], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !seeded {
+            conn.execute_batch(
+                "INSERT OR IGNORE INTO meta (key, value) SELECT DISTINCT 'scanned:' || root_id, '1' FROM projects;
+                 INSERT OR IGNORE INTO meta (key, value) VALUES ('scan_marks', '1');",
+            )?;
+        }
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         Ok(())
+    }
+
+    /// Records that a scan has read `root_id` into this index. A root without the mark has
+    /// never been read into it (a new or rebuilt index, a scan that did not finish), and the
+    /// next start reads it whatever its sync mode (`Engine::roots_to_catch_up`).
+    pub fn mark_root_scanned(&mut self, root_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('scanned:' || ?1, '1')",
+            params![root_id],
+        )?;
+        Ok(())
+    }
+
+    /// Whether `mark_root_scanned` was called for `root_id` on this index file.
+    pub fn root_scanned(&self, root_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM meta WHERE key = 'scanned:' || ?1", params![root_id], |_| Ok(()))
+            .optional()?
+            .is_some())
     }
 
     /// See the `revision` field: changes whenever project rows are written.
@@ -440,6 +488,8 @@ impl Index {
 
     pub fn remove_root(&mut self, root_id: &str) -> Result<()> {
         self.revision += 1;
+        self.conn
+            .execute("DELETE FROM meta WHERE key = 'scanned:' || ?1", params![root_id])?;
         self.conn.execute(
             "DELETE FROM projects_fts WHERE id IN (SELECT id FROM projects WHERE root_id = ?1)",
             params![root_id],

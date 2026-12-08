@@ -6,7 +6,7 @@
 import { create } from 'zustand';
 import { getBackend } from '@/lib/backend';
 import { extOf } from '@/lib/mesh';
-import { collectMesh, type MeshWorkerMessage } from '@/lib/mesh/stream';
+import { parseViaWorker } from '@/lib/mesh/stream';
 import { forgetThumbnail } from '@/lib/thumbs/useThumbnail';
 import type { ThumbJob } from '@/lib/types';
 import ThumbWorker from '@/workers/thumb-worker?worker';
@@ -86,23 +86,10 @@ async function detectMode(): Promise<Mode> {
 }
 
 /** The whole mesh of one file, parsed in the mesh worker. The worker speaks in slices
- * (`ready`, `begin`, `chunk`..., `done`), which `collectMesh` puts together (#123). */
+ * (`ready`, `begin`, `chunk`..., `done`), which are put together again (#123); one that
+ * says nothing is given up on (`parseViaWorker`). */
 function parseInWorker(buffer: ArrayBuffer, ext: string): Promise<import('@/lib/mesh').ParsedMesh> {
-  return new Promise((res, rej) => {
-    const w = new MeshWorker();
-    const collect = collectMesh();
-    w.onmessage = (e: MessageEvent<MeshWorkerMessage>) => {
-      try {
-        const mesh = collect(e.data);
-        if (mesh) { w.terminate(); res(mesh); }
-      } catch (err) {
-        w.terminate();
-        rej(err instanceof Error ? err : new Error(String(err)));
-      }
-    };
-    w.onerror = (e) => { w.terminate(); rej(e.error ?? new Error(e.message)); };
-    w.postMessage({ buffer, ext }, [buffer]);
-  });
+  return parseViaWorker(() => new MeshWorker(), buffer, ext);
 }
 
 /** One rendering at a time, whoever asks (the project queue or a file tile): a model is

@@ -336,8 +336,6 @@ pub struct Engine {
     /// (`set_watch_error`). Kept apart from `last_error` because a good scan does not end it.
     watch_errors: HashMap<String, String>,
     startup_notices: Vec<StartupNotice>,
-    /// The index was made again at this start: it is empty until every root has been read.
-    index_rebuilt: bool,
 }
 
 /// A stand-in for the network, see `Engine::set_page_fetcher`.
@@ -410,7 +408,6 @@ impl Engine {
             image_override: None,
             watch_errors: HashMap::new(),
             startup_notices,
-            index_rebuilt,
         })
     }
 
@@ -1363,6 +1360,7 @@ impl Engine {
             millis: started.elapsed().as_millis() as u64,
             trigger: job.trigger,
         };
+        self.index.mark_root_scanned(id)?;
         // a good scan ends every sync problem but one: a folder nothing watches is still that
         let watch_error = self.watch_errors.get(id).cloned();
         self.roots.update(id, |r| {
@@ -1457,14 +1455,19 @@ impl Engine {
     /// the index until something else triggers a scan. Polled roots come due on their own
     /// (`poll_due`), and a manual root is scanned when the user says so.
     ///
-    /// After a start that had to make the index again it is every root, whatever its mode:
-    /// the index is empty, and a library that stays empty until the user finds "Rescan" would
-    /// look like their projects are gone (#135).
+    /// A root the index has never read comes with them, whatever its mode: the index was
+    /// made again (damaged, deleted, a schema that started over) or the scan that should have
+    /// filled it did not finish, and a library that stays empty until the user finds "Rescan"
+    /// would look like their projects are gone (#135). The index itself knows which roots
+    /// those are (`Index::mark_root_scanned`), so a start that was cut short, or a root that
+    /// was out of reach then, is made up for at the next one.
     pub fn roots_to_catch_up(&self) -> Vec<String> {
-        if self.index_rebuilt {
-            return self.roots.list().iter().map(|r| r.id.clone()).collect();
-        }
-        self.watched_roots().into_iter().map(|(id, _)| id).collect()
+        self.roots
+            .list()
+            .iter()
+            .filter(|r| r.mode == SyncMode::Watch || !self.index.root_scanned(&r.id).unwrap_or(true))
+            .map(|r| r.id.clone())
+            .collect()
     }
 
     /// Every root in watch mode with its folder. The shell looks at the folders itself,
@@ -1593,6 +1596,18 @@ impl Engine {
             }
         }
         Ok(p)
+    }
+
+    /// Reads one project anew from its folder, into the index too, and returns it as it is
+    /// on disk now. `get_project` answers from the index and takes only the stamp and the
+    /// notes from the file: where nothing has scanned since another program wrote
+    /// `project.yaml` (a manual root, a poll that is not due), that is the old metadata with
+    /// the new stamp, and a save from there would pass the stamp check and write the old
+    /// values back. "Reload" after a conflict asks here.
+    pub fn reload_project(&mut self, id: &str) -> Result<Project> {
+        let p = self.online_project(id)?;
+        let dir = self.project_dir(&p)?;
+        self.reindex_dir(&p.root_id, &dir)
     }
 
     pub fn facets(&self, root_id: Option<&str>) -> Result<Facets> {

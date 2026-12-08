@@ -1,5 +1,5 @@
 import { Search } from 'lucide-react';
-import { useCallback, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { Group, Panel, Separator, type Layout } from 'react-resizable-panels';
 import { useTranslation } from 'react-i18next';
 import type { ScanState } from '@/App';
@@ -82,6 +82,18 @@ export function LibraryPage({ scanning, onScanEnd }: { scanning: ScanState; onSc
   const list = useMemo(() => (smartId ? smartProjects.data ?? [] : special ? [] : projects.data ?? []), [smartId, smartProjects.data, special, projects.data]);
   const pending = smartId ? smartProjects.isPending : projects.isPending;
   const selectedSet = useMemo(() => new Set(selected), [selected]);
+  // A project that left the list while it was selected (an edit ended its membership in a
+  // smart collection, it was deleted outside the app) leaves the selection too: the
+  // inspector would go on showing it, with Rename and Delete, and the status bar would count
+  // it (#132). Only a list that has arrived counts, not the one shown while the next loads.
+  const listed = smartId ? smartProjects : projects;
+  const arrived = !special && listed.isSuccess && !listed.isFetching && !listed.isPlaceholderData;
+  useEffect(() => {
+    if (!arrived) return;
+    const now = useUi.getState().selected;
+    const ids = new Set(list.map((p) => p.id));
+    if (now.some((id) => !ids.has(id))) select(now.filter((id) => ids.has(id)));
+  }, [arrived, list, select]);
 
   // An added project goes to the end of the selection, which is where Shift-click takes its
   // range anchor from; after a removal the anchor is the last one still selected.

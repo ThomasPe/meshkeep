@@ -1,10 +1,9 @@
-import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { reportError } from '@/lib/errors';
-import { keys, useUpdateMetadata } from '@/lib/queries';
+import { useReloadProject, useUpdateMetadata } from '@/lib/queries';
 import { isAppError, type Project, type UpdateMetadata } from '@/lib/types';
 
 /**
@@ -35,12 +34,12 @@ export function SidecarConflictDialog({ open, busy, onReload, onOverwrite, onClo
  * the conflict question attached: render `dialog` once and call `save`.
  *
  * A save that conflicts was rolled back to the stamp it was sent with, so the same save
- * would conflict again forever. "Reload" reads the project anew and drops the save; closing
- * the dialog does the same, since there is nothing typed to keep. "Overwrite" sends it again
- * with `force`.
+ * would conflict again forever. "Reload" reads the project anew, from its folder
+ * (`useReloadProject`), and drops the save; closing the dialog does the same, since there is
+ * nothing typed to keep. "Overwrite" sends it again with `force`.
  */
 export function useSidecarSave() {
-  const qc = useQueryClient();
+  const reloadProject = useReloadProject();
   const update = useUpdateMetadata();
   const [conflict, setConflict] = useState<{ id: string; update: UpdateMetadata; onSuccess?: (p: Project) => void } | null>(null);
   const save = (id: string, upd: UpdateMetadata, onSuccess?: (p: Project) => void) => update.mutate({ id, update: upd }, {
@@ -48,7 +47,7 @@ export function useSidecarSave() {
     onError: (e) => { if (isAppError(e) && e.code === 'sidecar_conflict') setConflict({ id, update: upd, onSuccess }); else reportError(e); },
   });
   const reload = () => {
-    if (conflict) void qc.invalidateQueries({ queryKey: keys.project(conflict.id) });
+    if (conflict) reloadProject(conflict.id).catch(reportError);
     setConflict(null);
   };
   const overwrite = () => {

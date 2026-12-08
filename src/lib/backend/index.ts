@@ -13,6 +13,12 @@ export interface Backend {
   scanRoot(id: string): Promise<ScanReport>;
   listProjects(query: ListQuery): Promise<ProjectSummary[]>;
   getProject(id: string): Promise<Project>;
+  /**
+   * The project read anew from its folder. `getProject` answers from the index, which can be
+   * behind the file (nothing has scanned since another program wrote project.yaml): "Reload"
+   * after a save conflict needs the values that belong to the new stamp.
+   */
+  reloadProject(id: string): Promise<Project>;
   tagCounts(rootId?: string | null): Promise<TagCount[]>;
   facets(rootId?: string | null): Promise<Facets>;
   batchUpdateMetadata(projectIds: string[], update: BatchUpdate): Promise<BatchReport>;

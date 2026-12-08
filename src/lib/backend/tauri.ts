@@ -16,6 +16,7 @@ export function createTauriBackend(): Backend {
     scanRoot: (id) => invoke('scan_root', { id }),
     listProjects: (query) => invoke('list_projects', { query }),
     getProject: (id) => invoke('get_project', { id }),
+    reloadProject: (id) => invoke('reload_project', { id }),
     tagCounts: (rootId) => invoke('tag_counts', { rootId: rootId ?? null }),
     facets: (rootId) => invoke('facets', { rootId: rootId ?? null }),
     batchUpdateMetadata: (projectIds, update) => invoke('batch_update_metadata', { projectIds, update }),

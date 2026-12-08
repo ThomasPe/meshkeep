@@ -42,6 +42,48 @@ export function streamModel(buffer: ArrayBuffer, ext: string, post: (m: MeshWork
   }
 }
 
+/** How long the worker script may take to say `ready`, and how long it may stay silent after. */
+export const WORKER_BOOT_MS = 4_000;
+export const WORKER_SILENCE_MS = 30_000;
+
+/**
+ * The whole mesh of one file, parsed in a mesh worker (`spawn` makes it). A worker that never
+ * boots, fails or stops answering is given up on and the file is parsed here instead, as the
+ * viewer does: the promise always settles. Thumbnails are rendered one at a time, so one
+ * that waited forever held up every picture after it until the app was restarted.
+ *
+ * The buffer is copied to the worker, not handed over: the fallback may still need it.
+ */
+export function parseViaWorker(spawn: () => Worker, buffer: ArrayBuffer, ext: string): Promise<ParsedMesh> {
+  return new Promise((res, rej) => {
+    let worker: Worker | null = null;
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    let booted = false;
+    const end = () => { settled = true; clearTimeout(watchdog); worker?.terminate(); worker = null; };
+    const fail = (err: unknown) => { end(); rej(err instanceof Error ? err : new Error(String(err))); };
+    const here = () => {
+      if (settled) return;
+      end();
+      try { res(parseModel(buffer, ext)); } catch (err) { rej(err instanceof Error ? err : new Error(String(err))); }
+    };
+    const arm = () => { clearTimeout(watchdog); watchdog = setTimeout(here, booted ? WORKER_SILENCE_MS : WORKER_BOOT_MS); };
+    const collect = collectMesh();
+    try { worker = spawn(); } catch { here(); return; }
+    worker.onmessage = (e: MessageEvent<MeshWorkerMessage>) => {
+      if (settled) return;
+      booted = true;
+      try {
+        const mesh = collect(e.data);
+        if (mesh) { end(); res(mesh); } else arm();
+      } catch (err) { fail(err); }
+    };
+    worker.onerror = () => here();
+    worker.postMessage({ buffer, ext });
+    arm();
+  });
+}
+
 /**
  * Collects the messages of one file into a mesh. Feed it every message: it answers `null`
  * until `done`, then the mesh; an `error` message is thrown.

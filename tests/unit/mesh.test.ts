@@ -1,10 +1,10 @@
 import { strToU8 } from 'fflate';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseModel } from '@/lib/mesh';
 import { generate3mf, generateObj, generateStl } from '@/lib/mesh/generate';
 import { parseObj } from '@/lib/mesh/obj';
 import { parse3mf, parseModelXml } from '@/lib/mesh/threemf';
-import { collectMesh, streamModel, type MeshWorkerMessage } from '@/lib/mesh/stream';
+import { collectMesh, parseViaWorker, streamModel, WORKER_BOOT_MS, WORKER_SILENCE_MS, type MeshWorkerMessage } from '@/lib/mesh/stream';
 import { computeFlatNormals, type ParsedMesh } from '@/lib/mesh/types';
 
 const bounds = (p: Float32Array) => {
@@ -278,5 +278,68 @@ describe('mesh worker protocol', () => {
     const second = run(generateObj(800, 2), 'obj').map(feed).at(-1)!;
     expect(second!.triangles).toBeGreaterThan(first!.triangles);
     expect(second!.positions.length).toBe(second!.triangles * 9);
+  });
+});
+
+// A mesh worker that says nothing. Thumbnails are rendered one at a time, so a parse that
+// waited forever for such a worker held up every picture after it.
+describe('a mesh worker that does not answer', () => {
+  afterEach(() => vi.useRealTimers());
+  /** A worker as the test plays it: `say` is the worker posting a message. */
+  const fake = () => {
+    const w = { onmessage: null as ((e: MessageEvent<MeshWorkerMessage>) => void) | null, onerror: null as ((e: ErrorEvent) => void) | null, posted: [] as unknown[], terminated: false, postMessage(m: unknown) { this.posted.push(m); }, terminate() { this.terminated = true; } };
+    return { worker: w, spawn: () => w as unknown as Worker, say: (m: MeshWorkerMessage) => w.onmessage?.({ data: m } as MessageEvent<MeshWorkerMessage>) };
+  };
+
+  it('is given up on when it never boots, and the file is parsed here', async () => {
+    vi.useFakeTimers();
+    const file = generateObj(200, 1);
+    const direct = parseModel(file.slice(0), 'obj');
+    const { worker, spawn } = fake();
+    const mesh = parseViaWorker(spawn, file, 'obj');
+    // the buffer went as a copy: the fallback still has it
+    expect(worker.posted).toHaveLength(1);
+    expect(file.byteLength).toBeGreaterThan(0);
+    await vi.advanceTimersByTimeAsync(WORKER_BOOT_MS - 1);
+    expect(worker.terminated).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(worker.terminated).toBe(true);
+    expect((await mesh).triangles).toBe(direct.triangles);
+  });
+  it('is given up on when it booted and then went silent', async () => {
+    vi.useFakeTimers();
+    const file = generateObj(200, 1);
+    const { worker, spawn, say } = fake();
+    const mesh = parseViaWorker(spawn, file, 'obj');
+    say({ type: 'ready' });
+    await vi.advanceTimersByTimeAsync(WORKER_BOOT_MS + 1);
+    expect(worker.terminated, 'a worker that booted gets the longer wait').toBe(false);
+    await vi.advanceTimersByTimeAsync(WORKER_SILENCE_MS);
+    expect(worker.terminated).toBe(true);
+    expect((await mesh).triangles).toBeGreaterThan(0);
+  });
+  it('is replaced by a parse here when it fails or cannot be started', async () => {
+    const file = generateObj(200, 1);
+    const { worker, spawn } = fake();
+    const failing = parseViaWorker(spawn, file, 'obj');
+    worker.onerror?.({ message: 'script error' } as ErrorEvent);
+    expect((await failing).triangles).toBeGreaterThan(0);
+    const none = await parseViaWorker(() => { throw new Error('no workers here'); }, file, 'obj');
+    expect(none.triangles).toBeGreaterThan(0);
+  });
+  it('answers with the worker\'s mesh when it does its work, and with its error', async () => {
+    const file = generateObj(200, 1);
+    const direct = parseModel(file.slice(0), 'obj');
+    const ok = fake();
+    const mesh = parseViaWorker(ok.spawn, file, 'obj');
+    ok.say({ type: 'ready' });
+    streamModel(file.slice(0), 'obj', (m) => ok.say(m));
+    expect((await mesh).positions).toEqual(direct.positions);
+    expect(ok.worker.terminated).toBe(true);
+    // a file that does not parse is the file's fault: no second try here
+    const bad = fake();
+    const failed = parseViaWorker(bad.spawn, file, 'obj');
+    bad.say({ type: 'error', error: 'no faces' });
+    await expect(failed).rejects.toThrow(/no faces/);
   });
 });

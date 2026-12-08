@@ -67,7 +67,13 @@ export function ImportDialog() {
         if (report.projects.length > 0) { setFilter({ kind: 'recent' }); navigate({ page: 'library' }); }
         else if (report.inbox_files > 0) { setFilter({ kind: 'inbox', rootId }); navigate({ page: 'library' }); }
       },
-      onError: (e) => { if (isAppError(e) && (e.code === 'invalid_name' || e.code === 'already_exists')) setError(t(`errors.${e.code}`)); else reportError(e); },
+      onError: (e) => {
+        if (!isAppError(e) || (e.code !== 'invalid_name' && e.code !== 'already_exists')) { reportError(e); return; }
+        // the engine's message is English but carries the name it stumbled over: with several
+        // rows the translated sentence alone would leave the user guessing which one to change
+        const name = items.map((i) => i.name).filter((n) => n && e.message.includes(n)).sort((a, b) => b.length - a.length)[0];
+        setError(name ? t('import.errorNamed', { name, problem: t(`errors.${e.code}`) }) : t(`errors.${e.code}`));
+      },
     });
   };
 

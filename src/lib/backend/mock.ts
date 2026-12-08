@@ -304,6 +304,8 @@ export function createMockBackend(): Backend {
       }
       return applyQuery(list, q).map(summary);
     },
+    // the mock has no index that could be behind the file
+    async reloadProject(id) { await delay(10); return { ...find(id) }; },
     async getProject(id) {
       await delay(10);
       const p = { ...find(id) };

@@ -12,11 +12,24 @@ use std::path::{Path, PathBuf};
 ///
 /// The flush is the point. A rename without it can outlive the data on a power loss, and the
 /// file is then empty or cut short; for a `project.yaml` that is the user's metadata gone,
-/// most likely on exFAT sticks and network shares (#135).
+/// most likely on exFAT sticks and network shares (#135). The rename is flushed too, where
+/// the system lets a folder be flushed (`sync_dir`): without that a file that was new can
+/// be missing again after a power loss, although the save was reported as done.
+///
+/// A volume that cannot flush (some network shares answer "not supported", macOS for its
+/// full flush on SMB) is written as before this function existed, without the guarantee: a
+/// save that fails there every time would be worse than one that is as safe as the volume
+/// allows.
 pub(crate) fn write_atomic(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<()> {
     let written = File::create(tmp).and_then(|mut f| {
         f.write_all(bytes)?;
-        f.sync_all()
+        match f.sync_all() {
+            Err(e) if flush_unsupported(&e) => {
+                tracing::debug!("{}: this volume cannot flush ({e}); written without", tmp.display());
+                Ok(())
+            }
+            other => other,
+        }
     });
     if let Err(e) = written {
         let _ = fs::remove_file(tmp);
@@ -32,7 +45,32 @@ pub(crate) fn write_atomic(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<()> 
             source: e,
         });
     }
+    sync_dir(path);
     Ok(())
+}
+
+/// Whether a failed flush says "this volume has no such thing" and not "the data did not
+/// reach the disk".
+fn flush_unsupported(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidInput, Unsupported};
+    // ENOTSUP on macOS is not mapped to `Unsupported` by every toolchain; ENOTTY is what a
+    // file system answers that does not know the full-flush request at all
+    matches!(e.kind(), Unsupported | InvalidInput) || (cfg!(target_vendor = "apple") && matches!(e.raw_os_error(), Some(25 | 45 | 102)))
+}
+
+/// Flushes the folder entry of `path` after a rename, as far as the system allows: on Unix
+/// a folder can be opened and flushed, on Windows it cannot (the rename there is journaled
+/// by NTFS; other volumes get what they give). Never an error: the file is in place, and
+/// the caller's save has succeeded.
+fn sync_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+            tracing::debug!("{}: folder not flushed ({e})", dir.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// One of the app's own JSON stores, read at start.
@@ -136,6 +174,9 @@ mod tests {
         write_atomic(&path, &tmp, b"two").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"two");
         assert!(!tmp.exists());
+        // a volume that has no flush is no failed write; a disk that is full is one
+        assert!(flush_unsupported(&std::io::Error::from(std::io::ErrorKind::Unsupported)));
+        assert!(!flush_unsupported(&std::io::Error::from(std::io::ErrorKind::StorageFull)));
         // a target that cannot be written leaves no temp file behind either
         let nowhere = t.path().join("missing").join("a.json");
         assert!(write_atomic(&nowhere, &t.path().join("b.tmp"), b"x").is_err());
