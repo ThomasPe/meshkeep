@@ -57,3 +57,31 @@ describe('hotkeys', () => {
     expect(hotkeyCaps(HOTKEYS.find((h) => h.action === 'rename')!, false)).toEqual(['f2']);
   });
 });
+
+// #128: what counts as "something is open over the page". A fake document that answers
+// `querySelector` for the attribute selectors the list is made of (the tests run without a
+// DOM); the real pages are covered by the UI tests.
+describe('open overlays', () => {
+  type Node = Record<string, string>;
+  const page = (...nodes: Node[]) => ({
+    querySelector: (selector: string) =>
+      nodes.find((n) => selector.split(',').some((part) => {
+        const attrs = [...part.matchAll(/\[([\w-]+)="([^"]*)"\]/g)];
+        expect(attrs.length, `only attribute selectors: ${part}`).toBeGreaterThan(0);
+        return attrs.every(([, name, value]) => n[name!] === value);
+      })) ?? null,
+  }) as unknown as Document;
+
+  it('a list that is part of the page is not one', () => {
+    // the file list of a project with several models is a listbox, always there
+    expect(overlayOpen(page({ role: 'listbox' }))).toBe(false);
+    expect(overlayOpen(page({ role: 'listbox', 'data-state': 'closed' }))).toBe(false);
+    const ctrlK = HOTKEYS.find((h) => h.key === 'k')!;
+    expect(hotkeyAllowed(ctrlK, el(false), page({ role: 'listbox' }))).toBe(true);
+  });
+  it('an open select, a menu and a dialog are', () => {
+    expect(overlayOpen(page({ role: 'listbox' }, { role: 'listbox', 'data-state': 'open' }))).toBe(true);
+    for (const role of ['dialog', 'alertdialog', 'menu']) expect(overlayOpen(page({ role })), role).toBe(true);
+    expect(overlayOpen(page({ role: 'button' }))).toBe(false);
+  });
+});

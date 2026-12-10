@@ -4,8 +4,9 @@
 //! Rules this module enforces:
 //! - Nothing is sent without a key; the key never reaches `settings.json` (the shell keeps
 //!   it in the OS credential store and hands it in per call).
-//! - Only the thumbnail PNG, file names and sizes, README/license text and the current
-//!   sidecar leave the machine. Model geometry never does.
+//! - Only the thumbnail PNG, file names and sizes, README/license text, the current sidecar
+//!   and the tags the library already uses leave the machine. Model geometry never does,
+//!   and neither does another text file or where the project lies in the library.
 //! - The model answers JSON against a fixed schema; the engine validates it before the UI
 //!   sees it (tags trimmed and lower-cased, licenses from a known list, lengths capped).
 //! - Responses are a cache keyed by a hash of the inputs (`<data dir>/ai-cache/`), never
@@ -702,6 +703,10 @@ pub struct AiSent {
     pub files: u32,
     pub documents: Vec<String>,
     pub sidecar: bool,
+    /// How many of the library's tags went along as the vocabulary to choose from. It is
+    /// part of the request, so it is part of what the dialog lists (#138).
+    #[serde(default)]
+    pub vocabulary: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -783,13 +788,86 @@ fn folder_name(p: &Project, root_dir: &Path) -> String {
     }
 }
 
-fn is_text_doc(name: &str) -> bool {
+/// The text files whose content may be sent: a README or a license, by name; as `.md`,
+/// `.txt` or without an extension. `Some(0)` for a README, `Some(1)` for a license: READMEs
+/// go first.
+///
+/// The name is `README`, `LICENSE`, `LICENCE` or `COPYING`, alone or with what tells such
+/// files apart: a language on a README (`README.de.md`, `readme_pt-br.txt`), a license's
+/// name on a license (`LICENSE-MIT`, `license_cc-by-4.0.txt`). Any other name is not one of
+/// them, and when in doubt a file stays here: the request then has a little less to go on.
+///
+/// It used to be every short-named `.md` or `.txt`, `passwords.txt` included, in file order,
+/// so that `a.txt` could take a README's place (#138); and after that every name that
+/// starts with one of the four words, which let `license_keys.txt` and
+/// `readme_passwords.txt` out as well. Rule 11 names README and license text, and that is
+/// all this lets through.
+fn sendable_doc(name: &str) -> Option<u8> {
     let lower = name.to_ascii_lowercase();
-    let ext_ok = lower.ends_with(".md") || lower.ends_with(".txt");
-    let stem_ok = ["readme", "license", "licence", "notes", "about", "info", "description"]
-        .iter()
-        .any(|k| lower.contains(k));
-    ext_ok && (stem_ok || lower.len() <= 24)
+    let stem = match lower.rsplit_once('.') {
+        Some((stem, "md" | "txt")) => stem,
+        Some(_) => return None,
+        None => lower.as_str(),
+    };
+    let (word, kind) = [("readme", 0u8), ("license", 1), ("licence", 1), ("copying", 1)]
+        .into_iter()
+        .find(|(word, _)| stem.starts_with(word))?;
+    let rest = &stem[word.len()..];
+    if rest.is_empty() {
+        return Some(kind);
+    }
+    let qualifier = rest.strip_prefix(['.', '-', '_', ' '])?;
+    let known = if kind == 0 {
+        is_language(qualifier)
+    } else {
+        is_license_name(qualifier)
+    };
+    known.then_some(kind)
+}
+
+/// `de`, `pt-br`, `zh_hans`: two letters, and a region or script after them at most.
+fn is_language(s: &str) -> bool {
+    let mut parts = s.split(['-', '_']);
+    let language = parts.next().unwrap_or_default();
+    let region_fits = match parts.next() {
+        Some(region) => (2..=4).contains(&region.len()) && region.bytes().all(|b| b.is_ascii_alphanumeric()),
+        None => true,
+    };
+    region_fits && parts.next().is_none() && language.len() == 2 && language.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// What follows `LICENSE-` begins with a license family: `mit`, `apache-2.0`, `gplv3`,
+/// `cc-by-4.0`, `cc0`. `keys`, `server` or a number alone do not.
+fn is_license_name(s: &str) -> bool {
+    const FAMILIES: [&str; 15] = [
+        "agpl",
+        "apache",
+        "bsd",
+        "cc",
+        "epl",
+        "gpl",
+        "isc",
+        "lesser",
+        "lgpl",
+        "mit",
+        "mpl",
+        "ofl",
+        "unlicense",
+        "wtfpl",
+        "zlib",
+    ];
+    let first = s.split(['.', '-', '_', ' ']).next().unwrap_or_default();
+    // `gplv3`, `apache2`, `cc0`: the version written onto the name
+    let unversioned = first.trim_end_matches(|c: char| c.is_ascii_digit());
+    let family = if unversioned.len() < first.len() {
+        unversioned
+            .strip_suffix('v')
+            .filter(|f| FAMILIES.contains(f))
+            .unwrap_or(unversioned)
+    } else {
+        first
+    };
+    FAMILIES.contains(&family)
 }
 
 fn clip(s: &str, max_chars: usize) -> String {
@@ -801,8 +879,8 @@ fn clip(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Builds the prompt from what the project already has on disk. Reads README-like text
-/// files and the cached thumbnail; never a model file.
+/// Builds the prompt from what the project already has on disk. Reads README and license
+/// files (`sendable_doc`) and the cached thumbnail; never a model file.
 pub fn prepare(
     data_dir: &Path,
     project: &Project,
@@ -814,10 +892,8 @@ pub fn prepare(
 ) -> Result<PreparedSuggestion> {
     let subject = folder_name(project, project_dir);
     let mut text = String::new();
+    // the folder's own name only: where it lies in the library is not sent (#138)
     text.push_str(&format!("Project folder: {subject}\n"));
-    if !project.rel_path.is_empty() {
-        text.push_str(&format!("Path in library: {}\n", project.rel_path));
-    }
     let mut sent = AiSent::default();
 
     // current sidecar values
@@ -862,13 +938,16 @@ pub fn prepare(
     }
     sent.files = project.files.len().min(MAX_FILES) as u32;
 
-    // README-like documents
-    let mut docs = 0;
-    for f in project
+    // README and license text: READMEs first, the ones at the top of the project before
+    // those further down
+    let mut candidates: Vec<(u8, usize, &crate::model::FileEntry)> = project
         .files
         .iter()
-        .filter(|f| f.kind == FileKind::Document && is_text_doc(&f.name))
-    {
+        .filter_map(|f| Some((sendable_doc(&f.name)?, f.rel_path.matches('/').count(), f)))
+        .collect();
+    candidates.sort_by(|a, b| (a.0, a.1, &a.2.rel_path).cmp(&(b.0, b.1, &b.2.rel_path)));
+    let mut docs = 0;
+    for (_, _, f) in candidates {
         if docs >= MAX_DOCS {
             break;
         }
@@ -887,6 +966,7 @@ pub fn prepare(
     if !vocabulary.is_empty() {
         text.push_str(&format!("\nLibrary tag vocabulary: {}\n", vocabulary.join(", ")));
     }
+    sent.vocabulary = vocabulary.len() as u32;
 
     // thumbnail
     let image_png = thumbnail.and_then(|p| match std::fs::read(p) {
@@ -1034,6 +1114,64 @@ pub fn test_request() -> AiRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_readme_or_a_license_by_name_is_a_sendable_document() {
+        let readmes = [
+            "README",
+            "README.md",
+            "readme.txt",
+            "ReadMe.MD",
+            "README.de.md",
+            "readme_de.txt",
+            "README-pt-BR.md",
+            "readme zh_Hans.txt",
+        ];
+        let licenses = [
+            "LICENSE",
+            "LICENSE.txt",
+            "LICENCE.md",
+            "COPYING",
+            "copying.txt",
+            "LICENSE-MIT",
+            "license_apache-2.0.txt",
+            "LICENSE-GPLv3.txt",
+            "license cc-by-4.0.md",
+            "LICENSE-CC0.txt",
+            "COPYING_LESSER.txt",
+        ];
+        for name in readmes {
+            assert_eq!(sendable_doc(name), Some(0), "{name}");
+        }
+        for name in licenses {
+            assert_eq!(sendable_doc(name), Some(1), "{name}");
+        }
+        // a name that only begins like one is some other file; so is another kind of file
+        let others = [
+            "license_keys.txt",
+            "licenses-bought.txt",
+            "licensekey.txt",
+            "license-server.md",
+            "LICENSE-2024.txt",
+            "license_mitarbeiter.txt",
+            "readme_passwords.txt",
+            "readmelater.txt",
+            "README_FIRST.txt",
+            "readme-de-at-wien.txt",
+            "copying-machine.txt",
+            "copyingnotes.md",
+            "notes.txt",
+            "a.md",
+            "README.pdf",
+            "LICENSE.html",
+            "license.key",
+            "license plate notes.txt",
+            "copying settings.txt",
+        ];
+        for name in others {
+            assert_eq!(sendable_doc(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn validate_cleans_tags_and_licenses() {

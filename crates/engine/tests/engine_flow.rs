@@ -1,7 +1,7 @@
 //! End-to-end engine flow on a temporary library: add root, scan, list, edit metadata
 //! (lazy sidecar creation, conflict detection), offline handling.
 
-use meshkeep_engine::model::{ListQuery, SidecarState, SyncMode};
+use meshkeep_engine::model::{ListQuery, RootProblem, SidecarState, SyncMode};
 use meshkeep_engine::{Engine, EngineError, PromoteItem, UpdateMetadata};
 use std::fs;
 use std::path::Path;
@@ -112,6 +112,7 @@ fn add_scan_edit_conflict_offline() {
     let roots = engine.roots().unwrap();
     assert_eq!(roots[0].status, meshkeep_engine::model::RootStatus::Offline);
     assert!(matches!(engine.scan_root(&root.id, |_| {}), Err(EngineError::RootOffline(_))));
+    assert_eq!(engine.root(&root.id).unwrap().last_error_kind, Some(RootProblem::Unreachable));
     let still = engine.list_projects(&ListQuery::default()).unwrap();
     assert_eq!(still.len(), 2);
     assert!(still.iter().all(|p| p.offline));
@@ -122,6 +123,7 @@ fn add_scan_edit_conflict_offline() {
     fs::rename(&moved, lib.path()).unwrap();
     engine.roots().unwrap();
     engine.scan_root(&root.id, |_| {}).unwrap();
+    assert_eq!(engine.root(&root.id).unwrap().last_error_kind, None, "a good scan ends it");
     assert!(engine.list_projects(&ListQuery::default()).unwrap().iter().all(|p| !p.offline));
 
     // traversal guard
@@ -456,6 +458,11 @@ fn scan_status_and_creator_filter() {
     assert!(r.last_error.is_none());
     engine.set_root_error(&root.id, "cannot watch").unwrap();
     assert_eq!(engine.root(&root.id).unwrap().last_error.as_deref(), Some("cannot watch"));
+    assert_eq!(
+        engine.root(&root.id).unwrap().last_error_kind,
+        None,
+        "a message without a kind of its own"
+    );
     engine.scan_root(&root.id, |_| {}).unwrap();
     assert!(engine.root(&root.id).unwrap().last_error.is_none(), "a good scan clears the error");
 
@@ -469,9 +476,12 @@ fn scan_status_and_creator_filter() {
         Some("cannot watch for changes"),
         "kept through a good scan"
     );
+    // #154: the window words this one itself, so it comes with its kind, through the scan too
+    let kind = |engine: &Engine| engine.root(&root.id).unwrap().last_error_kind;
+    assert_eq!(kind(&engine), Some(RootProblem::NotWatched));
     // a watcher that starts takes it back
     engine.set_watch_error(&root.id, None).unwrap();
-    assert_eq!(note(&engine), None);
+    assert_eq!((note(&engine), kind(&engine)), (None, None));
     engine.scan_root(&root.id, |_| {}).unwrap();
     assert_eq!(note(&engine), None, "and it does not come back");
     // so does a change of the mode: the note belonged to the watcher of the old one
@@ -497,6 +507,7 @@ fn scan_status_and_creator_filter() {
     engine.set_root_error(&root.id, "something else").unwrap();
     engine.set_watch_error(&root.id, None).unwrap();
     assert_eq!(note(&engine).as_deref(), Some("something else"));
+    assert_eq!(kind(&engine), None, "the kind went with the message it belonged to");
     engine.scan_root(&root.id, |_| {}).unwrap();
     let by_creator = engine
         .list_projects(&ListQuery {
@@ -1971,6 +1982,7 @@ fn a_root_that_is_gone_or_empty_keeps_its_projects() {
     assert!(listed(&engine).iter().all(|p| p.offline));
     let problem = status(&mut engine).last_error.unwrap_or_default();
     assert!(problem.contains("folder is empty"), "{problem}");
+    assert_eq!(status(&mut engine).last_error_kind, Some(RootProblem::Empty));
     // The roots read the window does after every scan finds a folder it can list. That is
     // not the library being back: the root stays offline, and so do its projects.
     assert_eq!(status(&mut engine).status, RootStatus::Offline);
@@ -2845,4 +2857,47 @@ fn a_file_the_app_deleted_is_not_carried_over_when_the_folder_cannot_be_read_aft
     let kit = engine.get_project(&id).unwrap();
     assert_eq!(kit.files.len(), 1);
     assert!(kit.warnings.is_empty(), "{:?}", kit.warnings);
+}
+
+/// "Reload" after a save conflict. `get_project` answers from the index and takes the stamp
+/// from the file: on a root nothing has scanned since, that is the old metadata under the new
+/// stamp, and a save from there passes the stamp check and writes the old values back.
+#[test]
+fn reload_reads_a_project_from_its_folder_not_from_the_index() {
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    touch(&lib.path().join("Vase/vase.stl"), 100);
+    let mut engine = Engine::open(data.path()).unwrap();
+    let root = engine.add_root(lib.path(), SyncMode::Manual).unwrap();
+    engine.scan_root(&root.id, |_| {}).unwrap();
+    let id = engine.list_projects(&ListQuery::default()).unwrap()[0].id.clone();
+    let update = |tags: &[&str]| UpdateMetadata {
+        tags: Some(tags.iter().map(|t| t.to_string()).collect()),
+        ..Default::default()
+    };
+    let saved = engine.update_metadata(&id, update(&["one"])).unwrap();
+
+    // another program writes the file; nothing scans
+    let yaml = lib.path().join("Vase/project.yaml");
+    let text = fs::read_to_string(&yaml).unwrap();
+    assert!(text.contains("one"));
+    fs::write(&yaml, text.replace("one", "written-outside")).unwrap();
+
+    let indexed = engine.get_project(&id).unwrap();
+    assert_eq!(indexed.tags, ["one"], "the index has not seen it");
+    assert_ne!(indexed.sidecar_stamp, saved.sidecar_stamp, "while the stamp is the file's");
+
+    let fresh = engine.reload_project(&id).unwrap();
+    assert_eq!(fresh.tags, ["written-outside"]);
+    assert_eq!(fresh.sidecar_stamp, indexed.sidecar_stamp);
+    assert_eq!(engine.get_project(&id).unwrap().tags, ["written-outside"], "and the index follows");
+
+    // a tag added now is added to what is on disk
+    let next = UpdateMetadata {
+        expected_stamp: fresh.sidecar_stamp,
+        ..update(&["written-outside", "mine"])
+    };
+    engine.update_metadata(&id, next).unwrap();
+    let text = fs::read_to_string(&yaml).unwrap();
+    assert!(text.contains("written-outside") && text.contains("mine"), "{text}");
 }

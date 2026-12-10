@@ -1,10 +1,11 @@
 import { strToU8 } from 'fflate';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseModel } from '@/lib/mesh';
 import { generate3mf, generateObj, generateStl } from '@/lib/mesh/generate';
 import { parseObj } from '@/lib/mesh/obj';
 import { parse3mf, parseModelXml } from '@/lib/mesh/threemf';
-import { computeFlatNormals } from '@/lib/mesh/types';
+import { collectMesh, parseViaWorker, streamModel, WORKER_BOOT_MS, WORKER_SILENCE_MS, type MeshWorkerMessage } from '@/lib/mesh/stream';
+import { computeFlatNormals, type ParsedMesh } from '@/lib/mesh/types';
 
 const bounds = (p: Float32Array) => {
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
@@ -217,5 +218,128 @@ describe('3MF memory behaviour (#66)', () => {
     const m = parse3mf(generate3mf({ '3D/3dmodel.model': root, '3D/Objects/my part.model': partXml }));
     expect(m.triangles).toBe(2);
     expect(Array.from(m.positions.slice(9, 12))).toEqual([7, 0, 0]);
+  });
+});
+
+// #123: the worker's protocol and the code that puts a mesh back together from it, run
+// against each other. The main-thread thumbnail fallback waited for a `parsed` reply the
+// worker never sent, so without OffscreenCanvas every model failed with "no geometry".
+describe('mesh worker protocol', () => {
+  const run = (buffer: ArrayBuffer, ext: string) => {
+    const sent: MeshWorkerMessage[] = [];
+    streamModel(buffer, ext, (m) => sent.push(m));
+    return sent;
+  };
+  // (`toEqual` on millions of floats takes seconds)
+  const same = (a: Float32Array, b: Float32Array) => a.length === b.length && a.every((v, i) => v === b[i]);
+  const collect = (messages: MeshWorkerMessage[]) => {
+    const feed = collectMesh();
+    let mesh: ParsedMesh | null = null;
+    for (const m of messages) {
+      expect(mesh, 'nothing follows `done`').toBeNull();
+      mesh = feed(m);
+    }
+    return mesh;
+  };
+
+  it('a binary STL sent in slices is collected into the mesh a direct parse gives', () => {
+    const file = generateStl(250_000, 3); // slices are 100 000 triangles
+    const direct = parseModel(file.slice(0), 'stl');
+    const sent = run(file, 'stl');
+    expect(sent.map((m) => m.type).filter((t) => t !== 'chunk')).toEqual(['begin', 'done']);
+    expect(sent.filter((m) => m.type === 'chunk').length).toBeGreaterThan(1);
+    // the worker says `ready` once before any file; a collector that sees it is not thrown off
+    const mesh = collect([{ type: 'ready' }, ...sent])!;
+    expect(mesh.triangles).toBe(direct.triangles);
+    expect(same(mesh.positions, direct.positions)).toBe(true);
+    expect(same(mesh.normals, direct.normals)).toBe(true);
+    expect(mesh.colors).toBeUndefined();
+  });
+  it('other formats arrive as one slice, colours included', () => {
+    for (const [file, ext] of [[generateObj(400, 1), 'obj'], [generate3mf(), '3mf']] as const) {
+      const direct = parseModel(file.slice(0), ext);
+      const sent = run(file, ext);
+      expect(sent.map((m) => m.type)).toEqual(['begin', 'chunk', 'done']);
+      const mesh = collect(sent)!;
+      expect(mesh.triangles).toBe(direct.triangles);
+      expect(mesh.positions).toEqual(direct.positions);
+      expect(mesh.colors).toEqual(direct.colors);
+    }
+  });
+  it('a file that does not parse is one error message, which the collector throws', () => {
+    const sent = run(new TextEncoder().encode('v 0 0 0\n').buffer as ArrayBuffer, 'obj');
+    expect(sent).toEqual([{ type: 'error', error: expect.stringMatching(/no faces/) }]);
+    expect(() => collect(sent)).toThrow(/no faces/);
+    expect(run(new ArrayBuffer(8), 'xyz')[0]).toMatchObject({ type: 'error' });
+  });
+  it('a collector is good for one file after another', () => {
+    const feed = collectMesh();
+    const first = run(generateObj(200, 1), 'obj').map(feed).at(-1)!;
+    const second = run(generateObj(800, 2), 'obj').map(feed).at(-1)!;
+    expect(second!.triangles).toBeGreaterThan(first!.triangles);
+    expect(second!.positions.length).toBe(second!.triangles * 9);
+  });
+});
+
+// A mesh worker that says nothing. Thumbnails are rendered one at a time, so a parse that
+// waited forever for such a worker held up every picture after it.
+describe('a mesh worker that does not answer', () => {
+  afterEach(() => vi.useRealTimers());
+  /** A worker as the test plays it: `say` is the worker posting a message. */
+  const fake = () => {
+    const w = { onmessage: null as ((e: MessageEvent<MeshWorkerMessage>) => void) | null, onerror: null as ((e: ErrorEvent) => void) | null, posted: [] as unknown[], terminated: false, postMessage(m: unknown) { this.posted.push(m); }, terminate() { this.terminated = true; } };
+    return { worker: w, spawn: () => w as unknown as Worker, say: (m: MeshWorkerMessage) => w.onmessage?.({ data: m } as MessageEvent<MeshWorkerMessage>) };
+  };
+
+  it('is given up on when it never boots, and the file is parsed here', async () => {
+    vi.useFakeTimers();
+    const file = generateObj(200, 1);
+    const direct = parseModel(file.slice(0), 'obj');
+    const { worker, spawn } = fake();
+    const mesh = parseViaWorker(spawn, file, 'obj');
+    // the buffer went as a copy: the fallback still has it
+    expect(worker.posted).toHaveLength(1);
+    expect(file.byteLength).toBeGreaterThan(0);
+    await vi.advanceTimersByTimeAsync(WORKER_BOOT_MS - 1);
+    expect(worker.terminated).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(worker.terminated).toBe(true);
+    expect((await mesh).triangles).toBe(direct.triangles);
+  });
+  it('is given up on when it booted and then went silent', async () => {
+    vi.useFakeTimers();
+    const file = generateObj(200, 1);
+    const { worker, spawn, say } = fake();
+    const mesh = parseViaWorker(spawn, file, 'obj');
+    say({ type: 'ready' });
+    await vi.advanceTimersByTimeAsync(WORKER_BOOT_MS + 1);
+    expect(worker.terminated, 'a worker that booted gets the longer wait').toBe(false);
+    await vi.advanceTimersByTimeAsync(WORKER_SILENCE_MS);
+    expect(worker.terminated).toBe(true);
+    expect((await mesh).triangles).toBeGreaterThan(0);
+  });
+  it('is replaced by a parse here when it fails or cannot be started', async () => {
+    const file = generateObj(200, 1);
+    const { worker, spawn } = fake();
+    const failing = parseViaWorker(spawn, file, 'obj');
+    worker.onerror?.({ message: 'script error' } as ErrorEvent);
+    expect((await failing).triangles).toBeGreaterThan(0);
+    const none = await parseViaWorker(() => { throw new Error('no workers here'); }, file, 'obj');
+    expect(none.triangles).toBeGreaterThan(0);
+  });
+  it('answers with the worker\'s mesh when it does its work, and with its error', async () => {
+    const file = generateObj(200, 1);
+    const direct = parseModel(file.slice(0), 'obj');
+    const ok = fake();
+    const mesh = parseViaWorker(ok.spawn, file, 'obj');
+    ok.say({ type: 'ready' });
+    streamModel(file.slice(0), 'obj', (m) => ok.say(m));
+    expect((await mesh).positions).toEqual(direct.positions);
+    expect(ok.worker.terminated).toBe(true);
+    // a file that does not parse is the file's fault: no second try here
+    const bad = fake();
+    const failed = parseViaWorker(bad.spawn, file, 'obj');
+    bad.say({ type: 'error', error: 'no faces' });
+    await expect(failed).rejects.toThrow(/no faces/);
   });
 });

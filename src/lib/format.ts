@@ -14,9 +14,14 @@ export function formatDate(iso: string, locale = 'en', now = new Date()): string
   const d = new Date(iso);
   if (Number.isNaN(d.getTime()) || d.getTime() === 0) return '–';
   const diffDays = Math.floor((now.getTime() - d.getTime()) / 864e5);
-  if (diffDays === 0 && now.toDateString() === d.toDateString()) return locale.startsWith('de') ? 'heute' : 'today';
-  if (diffDays === 1) return locale.startsWith('de') ? 'gestern' : 'yesterday';
+  // "today" and "yesterday" in the UI language, from the platform's own word list
+  if (diffDays === 0 && now.toDateString() === d.toDateString()) return relativeDay(0, locale);
+  if (diffDays === 1) return relativeDay(-1, locale);
   return d.toLocaleDateString(locale, { day: 'numeric', month: 'short', year: d.getFullYear() !== now.getFullYear() ? 'numeric' : undefined });
+}
+
+function relativeDay(days: number, locale: string): string {
+  return new Intl.RelativeTimeFormat(locale, { numeric: 'auto' }).format(days, 'day');
 }
 
 export function formatDuration(ms: number): string {

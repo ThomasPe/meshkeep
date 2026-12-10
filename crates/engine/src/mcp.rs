@@ -669,7 +669,7 @@ pub fn tools(settings: &McpSettings) -> Vec<Value> {
     if settings.allow_ai {
         let mut ai = tool(
             "suggest_metadata",
-            "Ask Meshkeep's own AI assistant what a project is: it looks at the project's preview picture, its file names, readme and license text and the metadata already there, and proposes title, creator, license, description and tags. For an agent that cannot see the preview itself. Uses the AI provider and key the user set up in Settings (one request per project; an answer is cached until the project changes) and sends those inputs there, never model geometry. Nothing is written: check the proposal and write what holds with update_metadata.",
+            "Ask Meshkeep's own AI assistant what a project is: it looks at the project's preview picture, its file names, readme and license text, the metadata already there and the tags the library uses, and proposes title, creator, license, description and tags. For an agent that cannot see the preview itself. Uses the AI provider and key the user set up in Settings (one request per project; an answer is cached until the project changes) and sends those inputs there, never model geometry. Nothing is written: check the proposal and write what holds with update_metadata.",
             schema(&[("project_id", s("Project id"))], &["project_id"]),
             true,
             false,
@@ -2294,7 +2294,11 @@ mod tests {
 
         // what the provider refuses reaches the agent as the tool's error
         engine.set_ai_provider(Some(Arc::new(MockProvider::new(MockMode::Unauthorized))));
-        std::fs::write(lib.path().join("Vase/notes.txt"), "changed, so the cached answer no longer applies").unwrap();
+        std::fs::write(
+            lib.path().join("Vase/README.txt"),
+            "changed, so the cached answer no longer applies",
+        )
+        .unwrap();
         engine.scan_root(&root.id, |_| {}).unwrap();
         assert!(failure(ask(&mut engine, &vase, Some(&stored))).contains("rejected the API key"));
         assert!(failure(ask(&mut engine, "nope", Some(&stored))).contains("project not found"));

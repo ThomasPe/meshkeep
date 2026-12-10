@@ -14,7 +14,7 @@ import { srgbToLinear } from '@/lib/mesh/types';
 import type { FileThumbListing } from '@/lib/thumbs/useFileThumb';
 import { cn } from '@/lib/utils';
 import MeshWorker from '@/workers/mesh-worker?worker';
-import type { MeshWorkerMessage } from '@/workers/mesh-worker';
+import type { MeshWorkerMessage } from '@/lib/mesh/stream';
 
 interface Props {
   project: Project;
@@ -85,7 +85,7 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
     try {
       renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
     } catch {
-      setStatus({ kind: 'error', text: 'WebGL unavailable' });
+      setStatus({ kind: 'error', text: t('project.webglUnavailable') });
       return;
     }
     renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -116,6 +116,7 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
       controls.update();
       renderer.render(scene, camera);
       // orientation readback for tests and debugging (no React re-render)
+      canvas.dataset.triangles = String((sceneRef.current?.mesh?.geometry.drawRange.count ?? 0) / 3);
       canvas.dataset.azimuth = controls.getAzimuthalAngle().toFixed(3);
       canvas.dataset.distance = camera.position.distanceTo(controls.target).toFixed(1);
     };
@@ -164,21 +165,33 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
     };
     sceneRef.current = state;
     return () => { state.dispose(); sceneRef.current = null; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const shownProject = useRef(projectId);
   useEffect(() => {
     const s = sceneRef.current;
     if (!s) return;
+    // Takes the model off the screen. Whatever will not be drawn must not leave the model
+    // before it standing there under the new file's name (#126): a file without a parser, an
+    // offline root, a failed load, another project. Within one project the old model stays
+    // until the first triangles of the next arrive, which is what `begin` replaces.
+    const clear = () => {
+      if (!s.mesh) return;
+      s.scene.remove(s.mesh); s.mesh.geometry.dispose(); (s.mesh.material as THREE.Material).dispose(); s.mesh = null;
+      s.frame();
+    };
+    if (shownProject.current !== projectId) { shownProject.current = projectId; clear(); }
     const file = current ? models.find((m) => m.rel_path === current) : undefined;
     if (!file) {
-      // nothing to show (no models, or the file is gone): clear the previous model
-      if (s.mesh) { s.scene.remove(s.mesh); s.mesh.geometry.dispose(); s.mesh = null; s.frame(); }
+      // nothing to show (no models, or the file is gone)
+      clear();
       setStatus({ kind: 'idle' });
       return;
     }
     const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
-    if (!PREVIEWABLE.has(ext)) { setStatus({ kind: 'unsupported', text: t('project.unsupported', { ext: ext.toUpperCase() }) }); return; }
-    if (offline) { setStatus({ kind: 'error', text: t('errors.root_offline') }); return; }
+    if (!PREVIEWABLE.has(ext)) { clear(); setStatus({ kind: 'unsupported', text: t('project.unsupported', { ext: ext.toUpperCase() }) }); return; }
+    if (offline) { clear(); setStatus({ kind: 'error', text: t('errors.root_offline') }); return; }
     let cancelled = false;
     let worker: Worker | null = null;
     const t0 = performance.now();
@@ -244,7 +257,7 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
           if (m.type === 'begin') {
             log('info', `begin, ${m.triangles} triangles`);
             total = m.triangles;
-            if (s.mesh) { s.scene.remove(s.mesh); s.mesh.geometry.dispose(); s.mesh = null; }
+            if (s.mesh) { s.scene.remove(s.mesh); s.mesh.geometry.dispose(); (s.mesh.material as THREE.Material).dispose(); s.mesh = null; }
             geom = new THREE.BufferGeometry();
             pos = new THREE.BufferAttribute(new Float32Array(total * 9), 3);
             nrm = new THREE.BufferAttribute(new Float32Array(total * 9), 3);
@@ -321,7 +334,7 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
     })().catch((e) => {
       const msg = isAppError(e) ? e.message : e instanceof Error ? e.message : String(e);
       log('error', `failed: ${msg}`);
-      if (!cancelled) { clearTimeout(slowTimer); setSlow(false); setStatus({ kind: 'error', text: msg }); }
+      if (!cancelled) { clearTimeout(slowTimer); setSlow(false); clear(); setStatus({ kind: 'error', text: msg }); }
     });
     return () => { cancelled = true; clearTimeout(slowTimer); worker?.terminate(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -355,7 +368,7 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
         {status.kind === 'ready' && <span data-testid="viewer-triangles">{t('project.triangles', { count: status.triangles ?? 0 })}</span>}
         <span className="ml-auto hidden sm:inline">{t('project.viewerHint')}</span>
         <Button size="icon-sm" variant="outline" onClick={() => void captureAsThumbnail()} disabled={status.kind !== 'ready' || offline || capturing} title={t('project.setViewThumbnail')} aria-label={t('project.setViewThumbnail')} data-testid="viewer-set-thumbnail"><Camera /></Button>
-        <Button size="icon-sm" variant="outline" onClick={reset} title="reset"><RotateCcw /></Button>
+        <Button size="icon-sm" variant="outline" onClick={reset} title={t('project.resetView')} aria-label={t('project.resetView')}><RotateCcw /></Button>
       </div>
     </div>
     {/* VIEW-8: the models of the project as a strip of previews; arrow keys walk through it */}

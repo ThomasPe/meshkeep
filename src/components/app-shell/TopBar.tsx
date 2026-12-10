@@ -61,7 +61,7 @@ export function TopBar({ route }: { route: Route }) {
             {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
           </Button>
         </TooltipTrigger>
-        <TooltipContent>{t('nav.theme')} ({loadTheme()})</TooltipContent>
+        <TooltipContent>{t('nav.theme')} ({t(`settings.themes.${loadTheme()}`)})</TooltipContent>
       </Tooltip>
     </header>
   );

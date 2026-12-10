@@ -113,10 +113,20 @@ pub struct AppInfo {
     webview: String,
     /// "Windows 10.0.26100" style string for bug reports.
     os_version: String,
+    /// What the engine had to repair to start (a store file set aside, the index made
+    /// again); the window says it once (#135). Empty on a normal start.
+    startup_notices: Vec<meshkeep_engine::StartupNotice>,
 }
 
 #[tauri::command(async)]
 pub fn app_info(app: AppHandle, state: State<AppState>) -> AppInfo {
+    // the window asks for this when it comes up and shows the notices: from here on they
+    // count as said (`startup_notices_told`), for this session they stay in the answer
+    let startup_notices = {
+        let engine = state.engine.lock().unwrap();
+        engine.startup_notices_told();
+        engine.startup_notices().to_vec()
+    };
     AppInfo {
         version: app.package_info().version.to_string(),
         data_dir: state.data_dir.to_string_lossy().into_owned(),
@@ -139,6 +149,7 @@ pub fn app_info(app: AppHandle, state: State<AppState>) -> AppInfo {
         arch: std::env::consts::ARCH.into(),
         webview: tauri::webview_version().unwrap_or_else(|_| "unknown".into()),
         os_version: os_info::get().to_string(),
+        startup_notices,
     }
 }
 
@@ -240,7 +251,7 @@ fn environment_block(app: &AppHandle, state: &AppState) -> String {
         .map(|r| {
             serde_json::json!({
                 "id": r.id, "path": r.path, "mode": r.mode, "status": r.status,
-                "last_scan": r.last_scan, "last_error": r.last_error,
+                "last_scan": r.last_scan, "last_error": r.last_error, "last_error_kind": r.last_error_kind,
             })
         })
         .collect();
@@ -251,6 +262,7 @@ fn environment_block(app: &AppHandle, state: &AppState) -> String {
         "app": { "version": info.version, "channel": info.channel, "updater": info.updater, "store": info.store, "e2e_build": info.e2e_build, "test_mode": info.test_mode },
         "system": { "os": info.os_version, "arch": info.arch, "webview": info.webview },
         "data_dir": info.data_dir,
+        "startup_notices": info.startup_notices,
         "library": { "projects": projects, "total_bytes": total_bytes, "favorites": engine.favorite_count().unwrap_or(0), "roots": roots },
         "previews": { "location": engine.thumb_location(), "stats": engine.thumb_stats().ok() },
         "scanner": { "ignore": engine.ignore_patterns(), "container_dirs": engine.container_dirs() },
@@ -394,6 +406,16 @@ pub fn get_project(app: AppHandle, state: State<AppState>, id: String) -> CmdRes
     if let Some(root_id) = stale {
         state::repair_root(&app, &root_id, &id, state::Missing::Folder);
     }
+    Ok(project)
+}
+
+/// The project read anew from its folder, index included: what "Reload" after a save
+/// conflict asks for. `get_project` answers from the index, which may not have seen the
+/// other program's change yet (`Engine::reload_project`).
+#[tauri::command(async)]
+pub fn reload_project(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<Project> {
+    let project = { state.engine.lock().unwrap().reload_project(&id)? };
+    let _ = app.emit("project://changed", serde_json::json!({ "projectId": project.id }));
     Ok(project)
 }
 
@@ -831,18 +853,21 @@ pub fn thumb_stats(state: State<AppState>) -> CmdResult<ThumbStats> {
     Ok(state.engine.lock().unwrap().thumb_stats()?)
 }
 
-/// Raw PNG bytes in the request body; the project id travels URL-encoded in a header
-/// (headers must be ASCII, folder names need not be).
+/// Raw PNG bytes in the request body; the job the picture was made for (as `thumb_queue`
+/// handed it out) travels as URL-encoded JSON in a header (headers must be ASCII, folder
+/// names need not be). `None` when the source file has changed since the job was handed out:
+/// nothing is stored then, and the project is still in the queue (#124).
 #[tauri::command(async)]
-pub fn store_thumbnail(state: State<AppState>, request: Request<'_>) -> CmdResult<String> {
-    let project_id = request
+pub fn store_thumbnail(state: State<AppState>, request: Request<'_>) -> CmdResult<Option<String>> {
+    let job: ThumbJob = request
         .headers()
-        .get("x-project-id")
+        .get("x-thumb-job")
         .and_then(|v| v.to_str().ok())
         .map(percent_decode)
+        .and_then(|json| serde_json::from_str(&json).ok())
         .ok_or(AppError {
             code: "shell",
-            message: "missing x-project-id header".into(),
+            message: "missing or unreadable x-thumb-job header".into(),
         })?;
     let InvokeBody::Raw(png) = request.body() else {
         return Err(AppError {
@@ -850,7 +875,7 @@ pub fn store_thumbnail(state: State<AppState>, request: Request<'_>) -> CmdResul
             message: "thumbnail body must be raw bytes".into(),
         });
     };
-    Ok(state.engine.lock().unwrap().store_thumbnail(&project_id, png)?)
+    Ok(state.engine.lock().unwrap().store_thumbnail_of(&job, png)?)
 }
 
 #[tauri::command(async)]
@@ -859,8 +884,8 @@ pub fn store_embedded_thumbnail(state: State<AppState>, project_id: String) -> C
 }
 
 #[tauri::command(async)]
-pub fn thumbnail_failed(state: State<AppState>, project_id: String, reason: String) -> CmdResult<()> {
-    Ok(state.engine.lock().unwrap().thumbnail_failed(&project_id, &reason)?)
+pub fn thumbnail_failed(state: State<AppState>, job: ThumbJob, reason: String) -> CmdResult<bool> {
+    Ok(state.engine.lock().unwrap().thumbnail_failed_of(&job, &reason)?)
 }
 
 /// VIEW-8: the cached previews of a project's model files.

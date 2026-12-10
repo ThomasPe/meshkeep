@@ -4,6 +4,7 @@ import tseslint from 'typescript-eslint';
 import reactHooks from 'eslint-plugin-react-hooks';
 import reactRefresh from 'eslint-plugin-react-refresh';
 import globals from 'globals';
+import noLiteralText from './scripts/eslint-no-literal-text.mjs';
 
 export default tseslint.config(
   { ignores: ['dist/**', 'target/**', 'node_modules/**', 'src-tauri/**', 'test-results/**', 'playwright-report/**'] },
@@ -27,6 +28,17 @@ export default tseslint.config(
       '@typescript-eslint/no-explicit-any': 'off',
       '@typescript-eslint/no-non-null-assertion': 'off',
       'no-empty': ['error', { allowEmptyCatch: true }],
+    },
+  },
+  {
+    // rule 5: every user-facing string goes through t(). The rule is the project's own
+    // (scripts/eslint-no-literal-text.mjs), so it costs no dependency.
+    files: ['src/**/*.tsx'],
+    plugins: { meshkeep: { rules: { 'no-literal-text': noLiteralText } } },
+    rules: {
+      // the same in every language: addresses, a file name, and a language's own name in the
+      // language list
+      'meshkeep/no-literal-text': ['error', { allow: ['^https?://', '^github\\.com/', '^project\\.yaml$', '^(Deutsch|English)$'] }],
     },
   },
 );

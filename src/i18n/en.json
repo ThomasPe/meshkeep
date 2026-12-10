@@ -42,7 +42,6 @@
     "projects_one": "{{count}} project",
     "projects_other": "{{count}} projects",
     "inView": "{{size}} in view",
-    "filter": "Filter",
     "sort": "Sort",
     "sortModified": "Date modified",
     "sortTitle": "Title",
@@ -95,7 +94,9 @@
     "duplicates": "Duplicates",
     "creatorSuggestions": "Creator suggestions",
     "packed": "packed",
-    "packedHint": "The models stay inside a zip in the project folder; Meshkeep reads them from there"
+    "packedHint": "The models stay inside a zip in the project folder; Meshkeep reads them from there",
+    "clearSearch": "Clear search",
+    "viewMode": "View"
   },
   "inspector": {
     "open": "Open",
@@ -174,7 +175,9 @@
       "from": "Read from {{site}}:",
       "image": "Cover picture from {{host}}",
       "imageNote": "Downloaded once and saved inside the project folder, so it stays when the page is gone."
-    }
+    },
+    "suggestSentVocabulary_one": "{{count}} tag your library uses",
+    "suggestSentVocabulary_other": "{{count}} tags your library uses"
   },
   "project": {
     "back": "Library",
@@ -187,18 +190,15 @@
     "license": "License",
     "sourceUrl": "Source URL",
     "description": "Description",
-    "printing": "Printing",
     "material": "Recommended material",
     "any": "any",
     "supportsRequired": "Supports required",
     "notes": "Notes",
     "notesPlaceholder": "0.2 mm, 15 % infill…",
-    "save": "Save to project.yaml",
     "saved": "project.yaml saved",
     "created": "project.yaml created",
     "saveHint": "Changes are written to project.yaml automatically, a second after the last edit or when you leave the form. The UI updates at once; the file is written atomically.",
     "openInApp": "Open with default app",
-    "viewer": "Viewer",
     "viewerHint": "drag to orbit · wheel to zoom",
     "loading": "Loading {{name}}…",
     "triangles": "{{count}} triangles",
@@ -218,7 +218,6 @@
     "attachmentHint": "Archives inside a project are kept as opaque backups. They are never extracted or browsed.",
     "images": "Images",
     "noImages": "No images in this project.",
-    "openImage": "Open in viewer",
     "imageOf": "{{index}} of {{total}}",
     "loadingProgress": "{{name}} · {{percent}} %",
     "parsing": "{{name}} · parsing…",
@@ -230,7 +229,9 @@
       "saving": "Saving…",
       "retrying": "Not saved. Trying again…",
       "failed": "Not saved. Retry, or keep editing.",
-      "saved": "All changes saved"
+      "saved": "All changes saved",
+      "conflict": "Not saved: project.yaml changed on disk",
+      "resolve": "Decide…"
     },
     "previewMenu": "Preview: re-render or choose automatically",
     "useAsThumbnail": "Use as preview",
@@ -247,7 +248,11 @@
     "packedNoDelete": "Inside the packed archive: unpack the project first",
     "modelStrip": "Models of this project",
     "showInViewer": "Show in the viewer",
-    "filesView": "View of the files"
+    "filesView": "View of the files",
+    "previousImage": "Previous picture",
+    "nextImage": "Next picture",
+    "webglUnavailable": "The 3D view is not available here (no WebGL).",
+    "resetView": "Reset the view"
   },
   "settings": {
     "title": "Settings",
@@ -295,7 +300,6 @@
     "webview": "WebView",
     "testMode": "test mode",
     "scanDone": "Scan finished: {{projects}} projects, {{files}} files in {{time}}",
-    "scanFailed": "Scan failed: {{message}}",
     "rootAdded": "Added {{path}}. Scanning…",
     "rootRemoved": "Removed {{path}}",
     "patternSaved": "Ignore patterns saved",
@@ -386,7 +390,7 @@
     "aiTesting": "Testing…",
     "aiTestOk": "Connected. Model: {{model}}",
     "aiTestFailed": "Connection failed: {{message}}",
-    "aiSent": "What leaves this computer when you ask for a suggestion: the project's preview image, file names and sizes, README and license text, and the metadata already recorded. Model files never do. Answers are cached in app data.",
+    "aiSent": "What leaves this computer when you ask for a suggestion: the project's preview image, file names and sizes, README and license text, the metadata already recorded, and the tags your library already uses, so that suggestions reuse them. Model files and other text files never do. Answers are cached in app data.",
     "network": "Network",
     "networkHint": "Optional features that contact other sites. All of them are off until you turn them on, and each one is described in the privacy policy.",
     "fetchPages": "Load model pages",
@@ -486,6 +490,12 @@
       "title": "title",
       "license": "license",
       "tags": "tags"
+    },
+    "storeBuild": "Store",
+    "rootProblem": {
+      "unreachable": "The folder cannot be reached: {{path}}",
+      "empty": "The folder is empty: {{path}}. A share that is not connected? Rescan it if the projects are really gone.",
+      "not_watched": "Changes in this folder cannot be watched. Switch it to \"Poll\"."
     }
   },
   "status": {
@@ -525,7 +535,12 @@
     "cancel": "Cancel",
     "close": "Close",
     "retry": "Retry",
-    "loading": "Loading…"
+    "loading": "Loading…",
+    "collapse": "Collapse",
+    "expand": "Expand",
+    "removeNamed": "Remove {{name}}",
+    "resizeSidebar": "Resize the sidebar",
+    "resizeInspector": "Resize the details panel"
   },
   "favorites": {
     "add": "Add to favorites",
@@ -668,7 +683,8 @@
     "policyPackedMove": "Packed projects: the archive itself moves into the project.",
     "policyPackedCopy": "Packed projects: a copy goes into the project, the original stays where it is.",
     "donePacked_one": "{{count}} kept packed",
-    "donePacked_other": "{{count}} kept packed"
+    "donePacked_other": "{{count}} kept packed",
+    "errorNamed": "{{name}}: {{problem}}"
   },
   "inbox": {
     "title": "Inbox",
@@ -695,7 +711,8 @@
     "promotedMany_other": "{{count}} projects created",
     "promoteFailedSome_one": "{{count}} file could not be turned into a project",
     "promoteFailedSome_other": "{{count}} files could not be turned into projects",
-    "duplicateName": "This name is used twice"
+    "duplicateName": "This name is used twice",
+    "selectAll": "Select all files"
   },
   "collections": {
     "title": "Collections",
@@ -708,8 +725,6 @@
     "renameTitle": "Rename collection",
     "deleteTitle": "Delete “{{name}}”?",
     "deleteBody": "Only the collection is removed. Projects and files stay where they are.",
-    "addTo": "Add to collection",
-    "removeFrom": "Remove from this collection",
     "added": "Added to “{{name}}”",
     "emptyHint": "Right-click a project to add it to a collection, or save a search as a smart collection.",
     "emptyCollection": "This collection is empty. Right-click a project → Add to collection.",
@@ -867,5 +882,17 @@
       "backspace": "⌫",
       "escape": "Esc"
     }
+  },
+  "startup": {
+    "reset": {
+      "settings": "Your settings could not be read and were reset",
+      "roots": "The list of your library folders could not be read",
+      "rootsHint": "Add your folders again. Nothing inside them was changed.",
+      "collections": "Favorites and collections could not be read and start empty",
+      "other": "{{file}} could not be read and was reset",
+      "kept": "The unreadable file is kept as {{kept}} in {{dir}}."
+    },
+    "indexRebuilt": "The library index was damaged and is being rebuilt",
+    "indexRebuiltHint": "Your folders are being read again. Files and metadata are not affected; previews are rendered anew."
   }
 }

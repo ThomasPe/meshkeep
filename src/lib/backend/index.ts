@@ -13,6 +13,12 @@ export interface Backend {
   scanRoot(id: string): Promise<ScanReport>;
   listProjects(query: ListQuery): Promise<ProjectSummary[]>;
   getProject(id: string): Promise<Project>;
+  /**
+   * The project read anew from its folder. `getProject` answers from the index, which can be
+   * behind the file (nothing has scanned since another program wrote project.yaml): "Reload"
+   * after a save conflict needs the values that belong to the new stamp.
+   */
+  reloadProject(id: string): Promise<Project>;
   tagCounts(rootId?: string | null): Promise<TagCount[]>;
   facets(rootId?: string | null): Promise<Facets>;
   batchUpdateMetadata(projectIds: string[], update: BatchUpdate): Promise<BatchReport>;
@@ -65,9 +71,14 @@ export interface Backend {
   deleteFile(projectId: string, relPath: string): Promise<Project | null>;
   thumbQueue(limit?: number): Promise<ThumbJob[]>;
   thumbStats(): Promise<ThumbStats>;
-  storeThumbnail(projectId: string, png: ArrayBuffer): Promise<string>;
+  /**
+   * Stores the picture made for `job`. `null` when the source file has changed since the job
+   * was handed out: nothing is stored, and the queue still holds the project (#124).
+   */
+  storeThumbnail(job: ThumbJob, png: ArrayBuffer): Promise<string | null>;
   storeEmbeddedThumbnail(projectId: string): Promise<string>;
-  thumbnailFailed(projectId: string, reason: string): Promise<void>;
+  /** Records that `job` could not be rendered; `false` when its source has changed since (not recorded). */
+  thumbnailFailed(job: ThumbJob, reason: string): Promise<boolean>;
   readThumbnail(key: string): Promise<ArrayBuffer>;
   /** VIEW-8: the cached previews of a project's model files (rendered on demand, see `lib/thumbs/files`). */
   fileThumbs(projectId: string): Promise<FileThumb[]>;

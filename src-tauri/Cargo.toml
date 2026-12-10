@@ -21,6 +21,8 @@ tauri-plugin-opener = "2.7"
 # OS toasts for finished imports and background scans while the window is in the background (APP-4).
 tauri-plugin-notification = "2"
 tauri-plugin-log = "2.10"
+# A second start focuses the running app instead of opening the same data a second time (#134).
+tauri-plugin-single-instance = "2"
 # OS name/version for the "send feedback" context block (APP-12).
 os_info = { version = "3", default-features = false }
 # AI API key in the OS credential store (ADR-0003); native backends only, no D-Bus dependency.
