@@ -119,6 +119,9 @@ fn only_readme_and_license_text_is_sent_and_no_path() {
     touch(&dir.join("secrets.txt"), b"hunter2");
     touch(&dir.join("a.md"), b"private notes");
     touch(&dir.join("notes.txt"), b"call Mia back");
+    // names that only begin like a README or a license are neither
+    touch(&dir.join("readme_passwords.txt"), b"wifi: tr0ub4dor");
+    touch(&dir.join("license_keys.txt"), b"slicer key 1234-5678");
     touch(&dir.join("LICENSE"), b"CC-BY-4.0, see creativecommons.org");
     touch(&dir.join("docs/readme_de.txt"), b"Kabelclips");
     let root = engine.roots().unwrap()[0].id.clone();
@@ -132,7 +135,7 @@ fn only_readme_and_license_text_is_sent_and_no_path() {
         "READMEs first, the nearest one before the others; two at most"
     );
     assert!(text.contains("By Maker Mia") && text.contains("Kabelclips"));
-    for private in ["hunter2", "private notes", "call Mia back"] {
+    for private in ["hunter2", "private notes", "call Mia back", "tr0ub4dor", "1234-5678"] {
         assert!(!text.contains(private), "{private:?} is not README or license text");
     }
     // their names are in the file list (rule 11: file names and sizes), their content is not

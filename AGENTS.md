@@ -73,8 +73,9 @@ merged. `docs/store/README.md` has the whole pipeline.
    without a key; the key lives in the OS credential store (`src-tauri/src/keys.rs`, one
    entry per provider, and a call only ever gets the configured provider's), never in
    `settings.json`, logs or the feedback excerpt. Only the thumbnail PNG, file names and sizes,
-   README/license text (files named `README*`, `LICENSE*`, `LICENCE*`, `COPYING*`; no other
-   text file), the current sidecar and the library's tag vocabulary are sent, never model
+   README/license text (files named `README`, `LICENSE`, `LICENCE` or `COPYING`, alone or
+   with a language or a license's name after it, as in `README.de.md` and `LICENSE-MIT`; no
+   other text file), the current sidecar and the library's tag vocabulary are sent, never model
    geometry and not where the project lies in the library; `AiSent` reports all of it and
    the dialog lists it. The engine
    validates the JSON answer; the user ticks fields in a dialog and the result goes through
@@ -141,7 +142,10 @@ dir), seeds and scans `MESHKEEP_FIXTURE_ROOT` if set, and lets `MESHKEEP_PICK_FO
 answer the native folder picker and `MESHKEEP_PICK_FILES` (`;`-separated) the import
 picker. `MESHKEEP_AI_MOCK` (`ok`, `unauthorized`, `rate_limited`, `invalid`, `unavailable`) swaps the
 hosted AI client for canned answers; the key gate stays, and the key is held in memory for the
-process. `fixtures/import` holds a bundle zip and a loose STL for import tests.
+process. The single-instance guard is off in test mode unless `MESHKEEP_SINGLE_INSTANCE=1`
+(the E2E suite sets it, to test the guard); the e2e build has its own identifier
+(`src-tauri/tauri.e2e.conf.json`), so an installed Meshkeep and a test run do not end each
+other. `fixtures/import` holds a bundle zip and a loose STL for import tests.
 `fixtures/library` is the deterministic sample library:
 tiny ASCII STLs, an OBJ, a PrusaSlicer-style 3MF with an embedded preview, one proper
 sidecar, one malformed sidecar, one nested sidecar, an attachment, ignored files.

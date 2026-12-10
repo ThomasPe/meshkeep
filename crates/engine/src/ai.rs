@@ -788,13 +788,20 @@ fn folder_name(p: &Project, root_dir: &Path) -> String {
     }
 }
 
-/// The text files whose content may be sent: a README or a license, by name (`README*`,
-/// `LICENSE*`, `LICENCE*`, `COPYING*`; as `.md`, `.txt` or without an extension). `Some(0)`
-/// for a README, `Some(1)` for a license: READMEs go first.
+/// The text files whose content may be sent: a README or a license, by name; as `.md`,
+/// `.txt` or without an extension. `Some(0)` for a README, `Some(1)` for a license: READMEs
+/// go first.
 ///
-/// It used to be every short-named `.md` or `.txt` as well, `passwords.txt` included, in
-/// file order, so that `a.txt` could take a README's place (#138). Rule 11 names README and
-/// license text, and that is all this lets through.
+/// The name is `README`, `LICENSE`, `LICENCE` or `COPYING`, alone or with what tells such
+/// files apart: a language on a README (`README.de.md`, `readme_pt-br.txt`), a license's
+/// name on a license (`LICENSE-MIT`, `license_cc-by-4.0.txt`). Any other name is not one of
+/// them, and when in doubt a file stays here: the request then has a little less to go on.
+///
+/// It used to be every short-named `.md` or `.txt`, `passwords.txt` included, in file order,
+/// so that `a.txt` could take a README's place (#138); and after that every name that
+/// starts with one of the four words, which let `license_keys.txt` and
+/// `readme_passwords.txt` out as well. Rule 11 names README and license text, and that is
+/// all this lets through.
 fn sendable_doc(name: &str) -> Option<u8> {
     let lower = name.to_ascii_lowercase();
     let stem = match lower.rsplit_once('.') {
@@ -802,13 +809,65 @@ fn sendable_doc(name: &str) -> Option<u8> {
         Some(_) => return None,
         None => lower.as_str(),
     };
-    if stem.starts_with("readme") {
-        Some(0)
-    } else if ["license", "licence", "copying"].iter().any(|k| stem.starts_with(k)) {
-        Some(1)
-    } else {
-        None
+    let (word, kind) = [("readme", 0u8), ("license", 1), ("licence", 1), ("copying", 1)]
+        .into_iter()
+        .find(|(word, _)| stem.starts_with(word))?;
+    let rest = &stem[word.len()..];
+    if rest.is_empty() {
+        return Some(kind);
     }
+    let qualifier = rest.strip_prefix(['.', '-', '_', ' '])?;
+    let known = if kind == 0 {
+        is_language(qualifier)
+    } else {
+        is_license_name(qualifier)
+    };
+    known.then_some(kind)
+}
+
+/// `de`, `pt-br`, `zh_hans`: two letters, and a region or script after them at most.
+fn is_language(s: &str) -> bool {
+    let mut parts = s.split(['-', '_']);
+    let language = parts.next().unwrap_or_default();
+    let region_fits = match parts.next() {
+        Some(region) => (2..=4).contains(&region.len()) && region.bytes().all(|b| b.is_ascii_alphanumeric()),
+        None => true,
+    };
+    region_fits && parts.next().is_none() && language.len() == 2 && language.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// What follows `LICENSE-` begins with a license family: `mit`, `apache-2.0`, `gplv3`,
+/// `cc-by-4.0`, `cc0`. `keys`, `server` or a number alone do not.
+fn is_license_name(s: &str) -> bool {
+    const FAMILIES: [&str; 15] = [
+        "agpl",
+        "apache",
+        "bsd",
+        "cc",
+        "epl",
+        "gpl",
+        "isc",
+        "lesser",
+        "lgpl",
+        "mit",
+        "mpl",
+        "ofl",
+        "unlicense",
+        "wtfpl",
+        "zlib",
+    ];
+    let first = s.split(['.', '-', '_', ' ']).next().unwrap_or_default();
+    // `gplv3`, `apache2`, `cc0`: the version written onto the name
+    let unversioned = first.trim_end_matches(|c: char| c.is_ascii_digit());
+    let family = if unversioned.len() < first.len() {
+        unversioned
+            .strip_suffix('v')
+            .filter(|f| FAMILIES.contains(f))
+            .unwrap_or(unversioned)
+    } else {
+        first
+    };
+    FAMILIES.contains(&family)
 }
 
 fn clip(s: &str, max_chars: usize) -> String {
@@ -1055,6 +1114,64 @@ pub fn test_request() -> AiRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_readme_or_a_license_by_name_is_a_sendable_document() {
+        let readmes = [
+            "README",
+            "README.md",
+            "readme.txt",
+            "ReadMe.MD",
+            "README.de.md",
+            "readme_de.txt",
+            "README-pt-BR.md",
+            "readme zh_Hans.txt",
+        ];
+        let licenses = [
+            "LICENSE",
+            "LICENSE.txt",
+            "LICENCE.md",
+            "COPYING",
+            "copying.txt",
+            "LICENSE-MIT",
+            "license_apache-2.0.txt",
+            "LICENSE-GPLv3.txt",
+            "license cc-by-4.0.md",
+            "LICENSE-CC0.txt",
+            "COPYING_LESSER.txt",
+        ];
+        for name in readmes {
+            assert_eq!(sendable_doc(name), Some(0), "{name}");
+        }
+        for name in licenses {
+            assert_eq!(sendable_doc(name), Some(1), "{name}");
+        }
+        // a name that only begins like one is some other file; so is another kind of file
+        let others = [
+            "license_keys.txt",
+            "licenses-bought.txt",
+            "licensekey.txt",
+            "license-server.md",
+            "LICENSE-2024.txt",
+            "license_mitarbeiter.txt",
+            "readme_passwords.txt",
+            "readmelater.txt",
+            "README_FIRST.txt",
+            "readme-de-at-wien.txt",
+            "copying-machine.txt",
+            "copyingnotes.md",
+            "notes.txt",
+            "a.md",
+            "README.pdf",
+            "LICENSE.html",
+            "license.key",
+            "license plate notes.txt",
+            "copying settings.txt",
+        ];
+        for name in others {
+            assert_eq!(sendable_doc(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn validate_cleans_tags_and_licenses() {

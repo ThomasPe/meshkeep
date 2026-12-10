@@ -99,7 +99,7 @@ test('#125: in a smart collection the star answers at once, and an edit that end
   // the collection is "tagged gridfinity": without the tag the project is not in it
   await first.click();
   await expect(page.getByTestId('inspector-title')).toHaveText(title);
-  await page.getByTestId('tag-editor').getByTestId('tag').filter({ hasText: 'gridfinity' }).getByRole('button').click();
+  await page.getByTestId('tag-editor').getByTestId('tag').filter({ hasText: 'gridfinity' }).getByTestId('tag-remove').click();
   await expect(page.getByTestId('result-count')).toHaveText('2');
   await expect(card(page, title)).toHaveCount(0);
   // and it leaves the selection with the list: the inspector would go on offering Rename
@@ -250,26 +250,27 @@ test('#129: the question is asked even when the window hears late that the save 
 
 test('#130: the sort control always names the order in use, in a collection and outside', async ({ page }) => {
   const sort = page.getByTestId('sort');
-  const pick = async (name: string) => { await sort.click(); await page.getByRole('option', { name }).click(); };
+  const pick = async (key: string) => { await sort.click(); await page.getByTestId(`sort-${key}`).click(); };
   await expect(sort).toContainText('Date modified');
   await page.getByTestId('filter-collection').click();
   await expect(sort).toContainText('Collection order');
   // another order inside the collection belongs to collections; the library keeps its own
-  await pick('Title');
+  await pick('title');
   await expect(sort).toContainText('Title');
   await expect(page.getByTestId('reorder-handle')).toHaveCount(0);
   await page.getByTestId('filter-all').click();
   await expect(sort).toContainText('Date modified'); // was empty: "collection order" is no order of the library
-  await pick('Size');
+  await pick('size');
   await page.getByTestId('filter-collection').click();
   await expect(sort).toContainText('Title');
-  await pick('Collection order');
+  await pick('collection');
   await expect(page.getByTestId('reorder-handle').first()).toBeVisible();
   await page.getByTestId('filter-all').click();
   await expect(sort).toContainText('Size');
   // the library's list never offers the manual order
   await sort.click();
-  await expect(page.getByRole('option', { name: 'Collection order' })).toHaveCount(0);
+  await expect(page.getByTestId('sort-modified')).toBeVisible();
+  await expect(page.getByTestId('sort-collection')).toHaveCount(0);
   await page.keyboard.press('Escape');
   // and both survive a reload
   await page.reload();
@@ -324,15 +325,15 @@ test('#132: a selection does not outlive the filter that showed it, nor the libr
   await expect(page.getByTestId('delete-dialog')).toHaveCount(0);
 
   // a tag filter does the same
-  await page.getByRole('button', { name: 'clear search' }).click();
+  await page.getByTestId('search-chip-clear').click();
   await card(page, 'Decorative Vase').click();
   await expect(page.getByTestId('status-selected')).toHaveText('1 selected');
-  await card(page, 'Gridfinity Baseplates').getByRole('button', { name: 'gridfinity' }).click();
+  await card(page, 'Gridfinity Baseplates').locator('[data-testid="card-tag"][data-tag="gridfinity"]').click();
   await expect(page.getByTestId('tag-chip')).toBeVisible();
   await expect(page.getByTestId('status-selected')).toHaveCount(0);
 
   // the count belongs to the library: Settings does not carry "1 selected" along
-  await page.getByTestId('tag-chip').getByRole('button').click();
+  await page.getByTestId('tag-chip-clear').click();
   await card(page, 'Decorative Vase').click();
   await expect(page.getByTestId('status-selected')).toHaveText('1 selected');
   await page.getByTestId('nav-settings').click();

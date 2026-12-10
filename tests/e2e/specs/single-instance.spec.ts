@@ -8,7 +8,9 @@ import path from 'node:path';
 // #134: one running app per user. Two of them held the same settings, favorites and index
 // and wrote over each other. A second start now hands over to the running app and exits
 // before it opens anything. The suite runs with the guard on (`MESHKEEP_SINGLE_INSTANCE`,
-// see wdio.conf.ts); test mode alone leaves it off.
+// see wdio.conf.ts); test mode alone leaves it off. The e2e build has an identifier of its
+// own, which is what the guard goes by: an installed Meshkeep that is open counts as another
+// app, and neither ends the other.
 describe('Meshkeep single instance', () => {
   it('a second start exits, opens nothing, and the running window keeps its state', async () => {
     await $('[data-testid="app"]').waitForDisplayed({ timeout: 30000 });

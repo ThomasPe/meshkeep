@@ -87,13 +87,19 @@ pub(crate) struct Store<T> {
 /// used to be an error, which stopped the app from starting at all, with no way for the user
 /// to get past it (#135). The copy is what they can repair or send; `set_aside` names it so
 /// the window can say what happened.
+///
+/// That a file was set aside is also written next to it (`<name>.reset`, holding the copy's
+/// name) until a start has acted on it and told the user (`settle_store`). A start that
+/// failed further on left no file at all, and the next one took that for a first start: it
+/// said nothing, and it kept the index of the folders that were gone with `roots.json`.
+/// With the note, a missing file still counts as set aside.
 pub(crate) fn read_store<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<Store<T>> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Store {
                 value: T::default(),
-                set_aside: None,
+                set_aside: pending_reset(path),
             })
         }
         Err(e) => {
@@ -105,17 +111,50 @@ pub(crate) fn read_store<T: serde::de::DeserializeOwned + Default>(path: &Path) 
     };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     match serde_json::from_slice(&bytes) {
-        Ok(value) => Ok(Store { value, set_aside: None }),
+        Ok(value) => {
+            // a file that reads: a note left by an earlier start is about a file that is no
+            // longer the one in use (the user put a repaired one back)
+            settle_store(path);
+            Ok(Store { value, set_aside: None })
+        }
         Err(e) => {
             let aside = aside_path(path);
             fs::rename(path, &aside).map_err(io_err(path))?;
             let kept = aside.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             tracing::warn!("{name} cannot be read ({e}); kept as {kept}, starting from defaults");
+            // best effort: without the note this start still says and does all of it
+            if let Err(e) = fs::write(reset_note(path), &kept) {
+                tracing::warn!("no note that {name} was set aside: {e}");
+            }
             Ok(Store {
                 value: T::default(),
                 set_aside: Some(kept),
             })
         }
+    }
+}
+
+/// Where it is noted that the store at `path` was set aside (see `read_store`).
+fn reset_note(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".reset");
+    PathBuf::from(name)
+}
+
+/// The name of the copy a start set aside and no start has acted on since.
+fn pending_reset(path: &Path) -> Option<String> {
+    let kept = fs::read_to_string(reset_note(path)).ok()?;
+    Some(kept.trim().to_string())
+}
+
+/// A start acted on the store at `path` having been set aside, and the window has the
+/// notice (`Engine::startup_notices_told`). Nothing is left to carry over.
+pub(crate) fn settle_store(path: &Path) {
+    let note = reset_note(path);
+    match fs::remove_file(&note) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("{} stays, the reset is told again at the next start: {e}", note.display()),
     }
 }
 
@@ -164,6 +203,35 @@ mod tests {
             assert_eq!(fs::read(t.path().join(&kept)).unwrap(), broken, "with its content");
             assert!(!path.exists(), "and is out of the way of the next save");
         }
+    }
+
+    #[test]
+    fn a_reset_is_remembered_until_a_start_got_through() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("thing.json");
+        fs::write(&path, b"{\"n\": ").unwrap();
+        let kept = read_store::<Thing>(&path).unwrap().set_aside.expect("set aside");
+        // the start that set it aside failed further on: the next one finds no file, and
+        // still knows why
+        let again = read_store::<Thing>(&path).unwrap();
+        assert_eq!((again.value, again.set_aside), (Thing::default(), Some(kept.clone())));
+        assert_eq!(read_store::<Thing>(&path).unwrap().set_aside, Some(kept), "until it is settled");
+        settle_store(&path);
+        assert_eq!(
+            read_store::<Thing>(&path).unwrap().set_aside,
+            None,
+            "then it is a store like any other"
+        );
+        settle_store(&path); // nothing to settle is no error
+
+        // a good file put back by hand ends it as well: nothing was reset for this start
+        fs::write(&path, b"{\"n\": ").unwrap();
+        assert!(read_store::<Thing>(&path).unwrap().set_aside.is_some());
+        fs::write(&path, r#"{"n": 5}"#).unwrap();
+        let s = read_store::<Thing>(&path).unwrap();
+        assert_eq!((s.value, s.set_aside), (Thing { n: 5 }, None));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read_store::<Thing>(&path).unwrap().set_aside, None, "and its note is gone");
     }
 
     #[test]

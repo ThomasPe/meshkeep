@@ -120,6 +120,13 @@ pub struct AppInfo {
 
 #[tauri::command(async)]
 pub fn app_info(app: AppHandle, state: State<AppState>) -> AppInfo {
+    // the window asks for this when it comes up and shows the notices: from here on they
+    // count as said (`startup_notices_told`), for this session they stay in the answer
+    let startup_notices = {
+        let engine = state.engine.lock().unwrap();
+        engine.startup_notices_told();
+        engine.startup_notices().to_vec()
+    };
     AppInfo {
         version: app.package_info().version.to_string(),
         data_dir: state.data_dir.to_string_lossy().into_owned(),
@@ -142,7 +149,7 @@ pub fn app_info(app: AppHandle, state: State<AppState>) -> AppInfo {
         arch: std::env::consts::ARCH.into(),
         webview: tauri::webview_version().unwrap_or_else(|_| "unknown".into()),
         os_version: os_info::get().to_string(),
-        startup_notices: state.engine.lock().unwrap().startup_notices().to_vec(),
+        startup_notices,
     }
 }
 

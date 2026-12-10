@@ -30,26 +30,26 @@ export function Toolbar({ title, crumbs, count, onRescan, scanning, sort, onSort
       <span className="text-sm font-semibold text-muted-foreground tabular" data-testid="result-count">{count}</span>
       {tags.map((tag) => (
         <span key={tag} className="inline-flex h-8 items-center gap-1.5 rounded-full bg-accent px-3 text-[13px] font-bold text-accent-foreground" data-testid="tag-chip">
-          {tag}<button type="button" aria-label={t('common.removeNamed', { name: tag })} onClick={() => removeTag(tag)} className="rounded-full p-0.5 opacity-70 hover:bg-black/10 hover:opacity-100"><X className="size-3.5" /></button>
+          {tag}<button type="button" aria-label={t('common.removeNamed', { name: tag })} onClick={() => removeTag(tag)} data-testid="tag-chip-clear" className="rounded-full p-0.5 opacity-70 hover:bg-black/10 hover:opacity-100"><X className="size-3.5" /></button>
         </span>
       ))}
       {chips.filter((c) => c.value).map((c) => (
-        <span key={c.key} className="inline-flex h-8 items-center gap-1.5 rounded-full bg-accent px-3 text-[13px] font-bold text-accent-foreground" data-testid={`${c.key}-chip`}>{c.icon}{c.upper ? c.value!.toUpperCase() : c.value}<button type="button" aria-label={t('common.removeNamed', { name: c.value })} onClick={c.clear} className="rounded-full p-0.5 opacity-70 hover:bg-black/10 hover:opacity-100"><X className="size-3.5" /></button></span>
+        <span key={c.key} className="inline-flex h-8 items-center gap-1.5 rounded-full bg-accent px-3 text-[13px] font-bold text-accent-foreground" data-testid={`${c.key}-chip`}>{c.icon}{c.upper ? c.value!.toUpperCase() : c.value}<button type="button" aria-label={t('common.removeNamed', { name: c.value })} onClick={c.clear} data-testid={`${c.key}-chip-clear`} className="rounded-full p-0.5 opacity-70 hover:bg-black/10 hover:opacity-100"><X className="size-3.5" /></button></span>
       ))}
       {text && (
-        <span className="inline-flex h-8 items-center gap-1.5 rounded-full bg-accent px-3 text-[13px] font-bold text-accent-foreground">“{text}”<button type="button" aria-label={t('library.clearSearch')} onClick={() => setText('')} className="rounded-full p-0.5 opacity-70 hover:bg-black/10 hover:opacity-100"><X className="size-3.5" /></button></span>
+        <span className="inline-flex h-8 items-center gap-1.5 rounded-full bg-accent px-3 text-[13px] font-bold text-accent-foreground">“{text}”<button type="button" aria-label={t('library.clearSearch')} onClick={() => setText('')} data-testid="search-chip-clear" className="rounded-full p-0.5 opacity-70 hover:bg-black/10 hover:opacity-100"><X className="size-3.5" /></button></span>
       )}
       <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
         {onSaveSmart && <Button variant="outline" size="sm" onClick={onSaveSmart} data-testid="save-smart" title={t('collections.saveSmartHint')}><Sparkles />{t('collections.saveSmart')}</Button>}
         <Select value={sort} onValueChange={(v) => onSort(v as SortKey)} disabled={sortLocked}>
           <SelectTrigger size="sm" data-testid="sort" className="max-w-[220px]"><span className="hidden text-muted-foreground xl:inline">{t('library.sort')}</span><SelectValue /></SelectTrigger>
           <SelectContent>
-            {collectionSort && <SelectItem value="collection">{t('library.sortCollection')}</SelectItem>}
-            <SelectItem value="modified">{t('library.sortModified')}</SelectItem>
-            <SelectItem value="added">{t('library.sortAdded')}</SelectItem>
-            <SelectItem value="title">{t('library.sortTitle')}</SelectItem>
-            <SelectItem value="creator">{t('library.sortCreator')}</SelectItem>
-            <SelectItem value="size">{t('library.sortSize')}</SelectItem>
+            {collectionSort && <SelectItem value="collection" data-testid="sort-collection">{t('library.sortCollection')}</SelectItem>}
+            <SelectItem value="modified" data-testid="sort-modified">{t('library.sortModified')}</SelectItem>
+            <SelectItem value="added" data-testid="sort-added">{t('library.sortAdded')}</SelectItem>
+            <SelectItem value="title" data-testid="sort-title">{t('library.sortTitle')}</SelectItem>
+            <SelectItem value="creator" data-testid="sort-creator">{t('library.sortCreator')}</SelectItem>
+            <SelectItem value="size" data-testid="sort-size">{t('library.sortSize')}</SelectItem>
           </SelectContent>
         </Select>
         <ToggleGroup type="single" value={view} onValueChange={(v) => v && setView(v as 'grid' | 'list')} aria-label={t('library.viewMode')}>

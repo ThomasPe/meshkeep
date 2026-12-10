@@ -113,6 +113,41 @@ fn a_truncated_roots_file_starts_without_folders_and_is_kept() {
 }
 
 #[test]
+fn a_start_that_fails_after_setting_a_file_aside_is_made_up_for_by_the_next() {
+    let (data, _lib, _id) = used_once();
+    truncate(&data.path().join("roots.json"));
+    // the start gets as far as setting roots.json aside, then meets a file it cannot read at
+    // all (a folder in the place of collections.json) and gives up
+    let collections = data.path().join("collections.json");
+    let good = fs::read(&collections).unwrap();
+    fs::remove_file(&collections).unwrap();
+    fs::create_dir(&collections).unwrap();
+    assert!(Engine::open(data.path()).is_err(), "this start fails");
+    let kept = kept_copy(data.path(), "roots.json");
+    assert_eq!(kept.len(), 1, "with roots.json already set aside");
+
+    // the next start finds no roots.json. That is no first start: it says what happened, and
+    // the index does not go on listing the projects of folders the app no longer knows
+    fs::remove_dir(&collections).unwrap();
+    fs::write(&collections, good).unwrap();
+    let mut engine = Engine::open(data.path()).expect("the app starts");
+    assert_eq!(reset_of(engine.startup_notices(), "roots.json"), Some(kept[0].as_str()));
+    assert!(engine.roots().unwrap().is_empty());
+    assert!(engine.list_projects(&ListQuery::default()).unwrap().is_empty());
+    drop(engine);
+
+    // that start ended before its window came up and asked: the next one says it again
+    let engine = Engine::open(data.path()).unwrap();
+    assert_eq!(reset_of(engine.startup_notices(), "roots.json"), Some(kept[0].as_str()));
+    engine.startup_notices_told();
+    drop(engine);
+
+    // said, and read: the start after that is a normal one
+    let engine = Engine::open(data.path()).unwrap();
+    assert!(engine.startup_notices().is_empty(), "{:?}", engine.startup_notices());
+}
+
+#[test]
 fn a_file_that_is_not_text_at_all_is_handled_the_same() {
     let (data, _lib, _id) = used_once();
     for file in ["settings.json", "roots.json", "collections.json"] {

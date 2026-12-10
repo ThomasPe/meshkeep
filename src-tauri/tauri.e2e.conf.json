@@ -1,4 +1,5 @@
 {
+  "identifier": "de.devsym.meshkeep.e2e",
   "app": {
     "withGlobalTauri": true,
     "security": {

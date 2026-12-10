@@ -22,9 +22,10 @@ Object.assign(process.env, {
   MESHKEEP_E2E_DATA_DIR: dataDir,
   MESHKEEP_E2E_FIXTURE: fixture,
   MESHKEEP_E2E_APP: app,
-  // Test mode leaves the single-instance guard off (a test run next to the installed app
-  // would end at once); this suite tests the guard, so it is on here (#134). Close an
-  // installed Meshkeep before running the suite locally.
+  // Test mode leaves the single-instance guard off; this suite tests the guard, so it is on
+  // here (#134). The service starts one app for all specs, so it is on for all of them. An
+  // installed Meshkeep is not in its way: the guard goes by the app's identifier, and the
+  // e2e build has its own (src-tauri/tauri.e2e.conf.json).
   MESHKEEP_SINGLE_INSTANCE: '1',
 });
 
@@ -50,4 +51,12 @@ export const config: WebdriverIO.Config = {
   framework: 'mocha',
   reporters: ['spec'],
   mochaOpts: { ui: 'bdd', timeout: 180000 },
+  // The specs read the English texts. The window takes the system's language unless one was
+  // chosen, and the e2e build's own identifier gives it a WebView profile where none was:
+  // on a machine that is not set to English the suite would read another language.
+  before: async (_capabilities, _specs, browser) => {
+    const b = browser as WebdriverIO.Browser;
+    const lang = await b.execute(() => { const was = localStorage.getItem('mm.lang'); localStorage.setItem('mm.lang', 'en'); return was; });
+    if (lang !== 'en') await b.refresh();
+  },
 };

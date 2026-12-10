@@ -80,7 +80,7 @@ export const ProjectCard = memo(function ProjectCard({ project: p, selected, sel
           </div>
           <div className="flex min-h-5.5 flex-wrap gap-1.5">
             {p.tags.slice(0, 3).map((tag) => (
-              <button key={tag} type="button" onClick={(e) => { e.stopPropagation(); onTag(tag); }} className="rounded-full bg-secondary px-2.5 py-0.5 text-xs font-semibold text-secondary-foreground hover:bg-accent hover:text-accent-foreground">{tag}</button>
+              <button key={tag} type="button" onClick={(e) => { e.stopPropagation(); onTag(tag); }} data-testid="card-tag" data-tag={tag} className="rounded-full bg-secondary px-2.5 py-0.5 text-xs font-semibold text-secondary-foreground hover:bg-accent hover:text-accent-foreground">{tag}</button>
             ))}
             {p.tags.length > 3 && <span className="rounded-full bg-secondary px-2 py-0.5 text-xs font-semibold text-muted-foreground">+{p.tags.length - 3}</span>}
           </div>

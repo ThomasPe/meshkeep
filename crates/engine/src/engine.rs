@@ -417,6 +417,20 @@ impl Engine {
         &self.startup_notices
     }
 
+    /// The window has asked for the notices, so the user gets to read them. Until then a
+    /// store that was set aside stays noted next to its file (`fsutil::read_store`), and the
+    /// next start says it again and does again what follows from it: a start that failed
+    /// after the file was moved, or was ended before its window came up, used to leave an
+    /// app without folders, with the index of the old ones, and not a word about why.
+    pub fn startup_notices_told(&self) {
+        if !self.startup_notices.iter().any(|n| matches!(n, StartupNotice::StoreReset { .. })) {
+            return;
+        }
+        for file in ["roots.json", "collections.json", "settings.json"] {
+            crate::fsutil::settle_store(&self.data_dir.join(file));
+        }
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }

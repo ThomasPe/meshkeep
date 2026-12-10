@@ -19,7 +19,8 @@ pub struct RuntimeConfig {
     /// Whether a second start hands over to the running app and exits (#134). Always in
     /// normal use. Off in test mode, whose data is its own: a test run next to the installed
     /// app would otherwise end at once. `MESHKEEP_SINGLE_INSTANCE=1` turns it on there, for
-    /// the test of the guard itself.
+    /// the test of the guard itself; the e2e build that test runs has an identifier of its
+    /// own (`tauri.e2e.conf.json`), so that it does not meet the installed app either.
     pub single_instance: bool,
 }
 

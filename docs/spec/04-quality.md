@@ -31,7 +31,10 @@
   loss.
 - One of the app's own files (`settings.json`, `roots.json`, `collections.json`) that
   cannot be read does not stop the start: it is kept next to itself as
-  `<name>.broken-<time>`, the app starts from that file's defaults and says so.
+  `<name>.broken-<time>`, the app starts from that file's defaults and says so. Until the
+  window has asked for that notice, a note stays next to the file (`<name>.reset`): a start
+  that fails or is ended before then is made up for by the next one, which says it and
+  empties the index of the folders that went with `roots.json`.
 - The index is a cache and never stops the start either: its pages are checked when it is
   opened, a damaged file is made again, and every root the index has not read yet is read
   at start, whatever its sync mode (the index records which roots a scan has read into it).
