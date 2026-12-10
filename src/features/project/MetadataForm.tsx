@@ -67,8 +67,15 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
 
   const set = <K extends keyof typeof form>(k: K, v: (typeof form)[K]) => setForm((f) => ({ ...f, [k]: v }));
   const dirty = JSON.stringify(form) !== JSON.stringify(toForm(p));
-  // nothing left to decide: the file now says what the form says
-  useEffect(() => { if (conflict && !dirty) { setConflict(false); setAsking(false); } }, [conflict, dirty]);
+  // Nothing left to decide: the file says what the form says. Measured against the file as it
+  // was last read (`based`), not against `p`: for the length of a save `p` holds the values the
+  // save hopes for, and the render that opens the conflict can still see them (the cache takes
+  // them back a timer later). Against `p` that render found nothing to save and closed the
+  // question it had just opened, and the dialog never showed.
+  const formText = JSON.stringify(form);
+  useEffect(() => {
+    if (conflict && formText === JSON.stringify(based.current.form)) { setConflict(false); setAsking(false); }
+  }, [conflict, formText, p.sidecar_stamp?.mtime_unix_nanos, p.sidecar_stamp?.size]);
 
   // `asked`: the user pressed "retry", so the error is shown even if it was shown before
   const save = (force = false, asked = false) => {

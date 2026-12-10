@@ -230,6 +230,24 @@ test('#129: a conflict stays open when the file is read again, until the user an
   await expect(page.getByTestId('field-creator')).toHaveValue('Mine');
 });
 
+test('#129: the question is asked even when the window hears late that the save was taken back', async ({ page }) => {
+  // For the length of a save the page holds the values the save hopes for, and takes them
+  // back a zero timer after the save failed. Where that timer ran after the render that
+  // opens the conflict (CI did that, a fast machine did not), the form saw nothing left to
+  // save and closed the question unasked. Here every zero timer runs late.
+  await page.addInitScript(() => {
+    const real = window.setTimeout.bind(window);
+    (window as unknown as { setTimeout: unknown }).setTimeout = (cb: TimerHandler, ms?: number, ...rest: unknown[]) => real(cb, ms ? ms : 30, ...rest);
+  });
+  await page.reload();
+  await expect(page.getByTestId('library')).toBeVisible();
+  await openProject(page, 'Robotic Arm v4');
+  await page.evaluate((id) => { const w = window as unknown as { __mockTouched?: Set<string> }; (w.__mockTouched ??= new Set()).add(id); }, ARM);
+  await page.getByTestId('field-creator').fill('Mine');
+  await expect(page.getByTestId('conflict-dialog')).toBeVisible({ timeout: 5000 });
+  await expect(page.getByTestId('autosave-status')).toHaveAttribute('data-state', 'conflict');
+});
+
 test('#130: the sort control always names the order in use, in a collection and outside', async ({ page }) => {
   const sort = page.getByTestId('sort');
   const pick = async (name: string) => { await sort.click(); await page.getByRole('option', { name }).click(); };
