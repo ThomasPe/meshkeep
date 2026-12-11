@@ -74,6 +74,44 @@ describe('parseModel', () => {
   });
 });
 
+describe('STL format detection (#142)', () => {
+  // Binary exporters may write "solid" into the 80-byte header; size alone decides.
+  const withSolidHeader = (buffer: ArrayBuffer) => {
+    const copy = buffer.slice(0);
+    new Uint8Array(copy).set(new TextEncoder().encode('solid exported part'));
+    return copy;
+  };
+
+  it('keeps every triangle when bytes follow the last binary triangle', () => {
+    const exact = withSolidHeader(generateStl(100, 3));
+    const padded = new Uint8Array(exact.byteLength + 3);
+    padded.set(new Uint8Array(exact));
+    expect(parseModel(padded.buffer as ArrayBuffer, 'stl').triangles).toBe(parseModel(exact, 'stl').triangles);
+  });
+
+  it('reads the complete triangles of a truncated binary file instead of an empty mesh', () => {
+    const exact = withSolidHeader(generateStl(100, 3));
+    const truncated = exact.slice(0, exact.byteLength - 1);
+    expect(parseModel(truncated, 'stl').triangles).toBe(parseModel(exact, 'stl').triangles - 1);
+  });
+
+  it('throws when an ASCII file has no facets or the text is not STL', () => {
+    const text = (value: string) => new TextEncoder().encode(value).buffer as ArrayBuffer;
+    expect(() => parseModel(text('solid empty\nendsolid empty\n'), 'stl')).toThrow(/no facets/);
+    expect(() => parseModel(text('not an stl file\n'), 'stl')).toThrow(/not an STL/i);
+  });
+
+  it('streams the complete triangles of a truncated binary file', async () => {
+    const { parseStlProgressive } = await import('@/lib/mesh/stl');
+    const exact = withSolidHeader(generateStl(100, 3));
+    const truncated = exact.slice(0, exact.byteLength - 1);
+    const sizes: number[] = [];
+    const n = parseStlProgressive(truncated, (chunk) => sizes.push(chunk.triangles), 50);
+    expect(n).toBe(parseModel(exact, 'stl').triangles - 1);
+    expect(sizes.reduce((sum, size) => sum + size, 0)).toBe(n);
+  });
+});
+
 describe('STL progressive (VIEW-1)', () => {
   it('streams binary files in slices that add up to the whole mesh', async () => {
     const { parseStlProgressive } = await import('@/lib/mesh/stl');
