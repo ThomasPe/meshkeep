@@ -1,12 +1,29 @@
 // Minimal STL parser (binary + ASCII). Used inside a Web Worker; no DOM access.
 import type { ParsedMesh } from './types';
 
+const HEADER_BYTES = 84;
+const TRIANGLE_BYTES = 50;
+/** Only the head is inspected for text; one triangle's floats already carry control bytes. */
+const TEXT_HEAD_BYTES = 512;
+/** A coordinate beyond this belongs to no model; bytes that are not triangles mostly read as such floats. */
+const MAX_COORDINATE = 1e12;
+/** How many records, spread over the data, are looked at before damaged binary data is believed. */
+const PLAUSIBILITY_SAMPLES = 1024;
+
+/**
+ * Picks the format without trusting the header text. A file whose size matches the header's
+ * triangle count is binary, even when the header begins with "solid". Text is read for its
+ * facets, with or without a "solid" line. Binary data with a size mismatch is read up to its
+ * last complete triangle, if what it holds reads as triangles at all.
+ */
 export function parseStl(buffer: ArrayBuffer): ParsedMesh {
-  if (buffer.byteLength >= 84) {
-    const n = new DataView(buffer).getUint32(80, true);
-    if (84 + n * 50 === buffer.byteLength) return parseBinary(buffer, n);
-  }
-  return parseAscii(new TextDecoder().decode(buffer));
+  const exact = exactBinaryTriangleCount(buffer);
+  if (exact !== null) return parseBinary(buffer, exact);
+
+  const encoding = textEncoding(buffer);
+  if (encoding !== null) return parseText(buffer, encoding);
+
+  return parseBinary(buffer, damagedBinaryTriangles(buffer));
 }
 
 /** A slice of triangles `[offset, offset + triangles)` of a mesh being parsed. */
@@ -22,21 +39,96 @@ export interface MeshChunk {
  * rest is still being read. Returns the triangle count; ASCII files come as one chunk.
  */
 export function parseStlProgressive(buffer: ArrayBuffer, onChunk: (c: MeshChunk, total: number) => void, chunkTriangles = 100_000): number {
-  if (buffer.byteLength >= 84) {
-    const n = new DataView(buffer).getUint32(80, true);
-    if (84 + n * 50 === buffer.byteLength) {
-      for (let start = 0; start < n || (n === 0 && start === 0); start += chunkTriangles) {
-        const count = Math.min(chunkTriangles, n - start);
-        const part = parseBinaryRange(buffer, start, count);
-        onChunk({ offset: start, triangles: count, positions: part.positions, normals: part.normals }, n);
-        if (n === 0) break;
-      }
-      return n;
+  let n = exactBinaryTriangleCount(buffer);
+
+  if (n === null) {
+    const encoding = textEncoding(buffer);
+    if (encoding !== null) {
+      const whole = parseText(buffer, encoding);
+      onChunk({ offset: 0, triangles: whole.triangles, positions: whole.positions, normals: whole.normals }, whole.triangles);
+      return whole.triangles;
+    }
+    n = damagedBinaryTriangles(buffer);
+  }
+
+  for (let start = 0; start < n || (n === 0 && start === 0); start += chunkTriangles) {
+    const count = Math.min(chunkTriangles, n - start);
+    const part = parseBinaryRange(buffer, start, count);
+    onChunk({ offset: start, triangles: count, positions: part.positions, normals: part.normals }, n);
+    if (n === 0) break;
+  }
+  return n;
+}
+
+/** Triangle count when the byte length matches the header exactly; null when it does not. */
+function exactBinaryTriangleCount(buffer: ArrayBuffer): number | null {
+  if (buffer.byteLength < HEADER_BYTES) return null;
+  const n = new DataView(buffer).getUint32(80, true);
+  return HEADER_BYTES + n * TRIANGLE_BYTES === buffer.byteLength ? n : null;
+}
+
+/** Complete triangle records present in binary data whose length does not match the header. */
+function completeBinaryTriangles(buffer: ArrayBuffer): number {
+  if (buffer.byteLength < HEADER_BYTES + TRIANGLE_BYTES) return 0;
+  const declared = new DataView(buffer).getUint32(80, true);
+  const present = Math.floor((buffer.byteLength - HEADER_BYTES) / TRIANGLE_BYTES);
+  return Math.min(declared, present);
+}
+
+/**
+ * Complete triangle records of binary data whose length does not match the header. Throws
+ * when there is none, and when the records do not read as triangles: an archive or a picture
+ * with the wrong extension has a size mismatch too, and would be drawn as noise.
+ */
+function damagedBinaryTriangles(buffer: ArrayBuffer): number {
+  const complete = completeBinaryTriangles(buffer);
+  if (complete === 0) throw new Error('Not an STL file: the binary data ends before the first triangle');
+  if (!looksLikeTriangles(buffer, complete)) throw new Error('Not an STL file: the binary data does not hold triangles');
+  return complete;
+}
+
+/**
+ * Whether records spread over the data hold finite coordinates of a believable size. Only the
+ * vertices are looked at: exporters leave the normal unset often enough.
+ */
+function looksLikeTriangles(buffer: ArrayBuffer, n: number): boolean {
+  const view = new DataView(buffer);
+  const stride = Math.max(1, Math.floor(n / PLAUSIBILITY_SAMPLES));
+  for (let i = 0; i < n; i += stride) {
+    const record = HEADER_BYTES + i * TRIANGLE_BYTES;
+    for (let f = 3; f < 12; f++) {
+      // written so that NaN fails as well
+      if (!(Math.abs(view.getFloat32(record + f * 4, true)) <= MAX_COORDINATE)) return false;
     }
   }
-  const whole = parseAscii(new TextDecoder().decode(buffer));
-  onChunk({ offset: 0, triangles: whole.triangles, positions: whole.positions, normals: whole.normals }, whole.triangles);
-  return whole.triangles;
+  return true;
+}
+
+/**
+ * The encoding of a file whose head reads as text (no control characters other than tab and
+ * line breaks), null for binary data. UTF-16 is known by its byte order mark; looked at byte
+ * by byte, every other character of it is a zero and the file would pass for binary.
+ */
+function textEncoding(buffer: ArrayBuffer): string | null {
+  const head = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, TEXT_HEAD_BYTES));
+  const encoding = head[0] === 0xff && head[1] === 0xfe ? 'utf-16le' : head[0] === 0xfe && head[1] === 0xff ? 'utf-16be' : 'utf-8';
+  const text = new TextDecoder(encoding).decode(head);
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 9 || (code > 13 && code < 32)) return null;
+  }
+  return encoding;
+}
+
+/**
+ * The facets of a text file. The "solid" line is not asked for: files without one are around,
+ * and it only decides how the error for a text without facets is worded.
+ */
+function parseText(buffer: ArrayBuffer, encoding: string): ParsedMesh {
+  const text = new TextDecoder(encoding).decode(buffer);
+  const mesh = parseAscii(text);
+  if (mesh.triangles === 0) throw new Error(/^\s*solid\b/i.test(text) ? 'ASCII STL has no facets' : 'Not an STL file: the text holds no facets');
+  return mesh;
 }
 
 function parseBinary(buffer: ArrayBuffer, n: number): ParsedMesh {
@@ -47,7 +139,7 @@ function parseBinaryRange(buffer: ArrayBuffer, start: number, n: number): Parsed
   const view = new DataView(buffer);
   const positions = new Float32Array(n * 9);
   const normals = new Float32Array(n * 9);
-  let off = 84 + start * 50;
+  let off = HEADER_BYTES + start * TRIANGLE_BYTES;
   for (let i = 0; i < n; i++) {
     const nx = view.getFloat32(off, true), ny = view.getFloat32(off + 4, true), nz = view.getFloat32(off + 8, true);
     off += 12;

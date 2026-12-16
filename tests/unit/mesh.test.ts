@@ -74,6 +74,92 @@ describe('parseModel', () => {
   });
 });
 
+describe('STL format detection (#142)', () => {
+  // Binary exporters may write "solid" into the 80-byte header; size alone decides.
+  const withSolidHeader = (buffer: ArrayBuffer) => {
+    const copy = buffer.slice(0);
+    new Uint8Array(copy).set(new TextEncoder().encode('solid exported part'));
+    return copy;
+  };
+
+  it('keeps every triangle when bytes follow the last binary triangle', () => {
+    const exact = withSolidHeader(generateStl(100, 3));
+    const padded = new Uint8Array(exact.byteLength + 3);
+    padded.set(new Uint8Array(exact));
+    expect(parseModel(padded.buffer as ArrayBuffer, 'stl').triangles).toBe(parseModel(exact, 'stl').triangles);
+  });
+
+  it('reads the complete triangles of a truncated binary file instead of an empty mesh', () => {
+    const exact = withSolidHeader(generateStl(100, 3));
+    const truncated = exact.slice(0, exact.byteLength - 1);
+    expect(parseModel(truncated, 'stl').triangles).toBe(parseModel(exact, 'stl').triangles - 1);
+  });
+
+  it('throws when an ASCII file has no facets or the text is not STL', () => {
+    const text = (value: string) => new TextEncoder().encode(value).buffer as ArrayBuffer;
+    expect(() => parseModel(text('solid empty\nendsolid empty\n'), 'stl')).toThrow(/no facets/);
+    expect(() => parseModel(text('not an stl file\n'), 'stl')).toThrow(/not an STL/i);
+  });
+
+  const facet = 'facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\n';
+
+  it('reads the facets of a text file that has no "solid" line', async () => {
+    const { parseStlProgressive } = await import('@/lib/mesh/stl');
+    const text = (value: string) => new TextEncoder().encode(value).buffer as ArrayBuffer;
+    for (const file of [facet + facet, `; exported by a script\n${facet}`, `solid_part\n${facet}endsolid\n`]) {
+      const expected = file.split('endfacet').length - 1;
+      expect(parseModel(text(file), 'stl').triangles).toBe(expected);
+      const sizes: number[] = [];
+      expect(parseStlProgressive(text(file), (chunk) => sizes.push(chunk.triangles))).toBe(expected);
+      expect(sizes).toEqual([expected]);
+    }
+  });
+
+  // Windows PowerShell writes redirected output as UTF-16: byte by byte that is no text
+  it('reads an ASCII file saved as UTF-16 as text, not as binary triangles', () => {
+    const utf16 = (value: string, littleEndian: boolean) => {
+      const out = new DataView(new ArrayBuffer(2 + value.length * 2));
+      out.setUint16(0, 0xfeff, littleEndian);
+      for (let i = 0; i < value.length; i++) out.setUint16(2 + i * 2, value.charCodeAt(i), littleEndian);
+      return out.buffer as ArrayBuffer;
+    };
+    const file = `solid a\n${facet}${facet}endsolid a\n`;
+    for (const littleEndian of [true, false]) {
+      const mesh = parseModel(utf16(file, littleEndian), 'stl');
+      expect(mesh.triangles).toBe(2);
+      expect(Array.from(mesh.positions.slice(0, 9))).toEqual([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    }
+  });
+
+  it('refuses binary data that is not triangles instead of drawing it', async () => {
+    const { parseStlProgressive } = await import('@/lib/mesh/stl');
+    // what an archive or a picture named .stl looks like: bytes without a pattern
+    const noise = (bytes: number) => {
+      const out = new Uint8Array(bytes);
+      let state = 0x2545f491;
+      for (let i = 0; i < bytes; i++) { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; out[i] = state >>> 24; }
+      new DataView(out.buffer).setUint32(80, 150, true); // a count that the size does not match
+      return out.buffer as ArrayBuffer;
+    };
+    for (const bytes of [10_000, 84 + 50 * 3 + 7, 2_000_003]) {
+      expect(() => parseModel(noise(bytes), 'stl')).toThrow(/not an STL/i);
+      const sizes: number[] = [];
+      expect(() => parseStlProgressive(noise(bytes), (chunk) => sizes.push(chunk.triangles))).toThrow(/not an STL/i);
+      expect(sizes).toEqual([]);
+    }
+  });
+
+  it('streams the complete triangles of a truncated binary file', async () => {
+    const { parseStlProgressive } = await import('@/lib/mesh/stl');
+    const exact = withSolidHeader(generateStl(100, 3));
+    const truncated = exact.slice(0, exact.byteLength - 1);
+    const sizes: number[] = [];
+    const n = parseStlProgressive(truncated, (chunk) => sizes.push(chunk.triangles), 50);
+    expect(n).toBe(parseModel(exact, 'stl').triangles - 1);
+    expect(sizes.reduce((sum, size) => sum + size, 0)).toBe(n);
+  });
+});
+
 describe('STL progressive (VIEW-1)', () => {
   it('streams binary files in slices that add up to the whole mesh', async () => {
     const { parseStlProgressive } = await import('@/lib/mesh/stl');
