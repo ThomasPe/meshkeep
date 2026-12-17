@@ -6,6 +6,8 @@
 import { create } from 'zustand';
 import { getBackend } from '@/lib/backend';
 import { extOf } from '@/lib/mesh';
+import { parseViaWorker } from '@/lib/mesh/stream';
+import { forgetThumbnail } from '@/lib/thumbs/useThumbnail';
 import type { ThumbJob } from '@/lib/types';
 import ThumbWorker from '@/workers/thumb-worker?worker';
 import MeshWorker from '@/workers/mesh-worker?worker';
@@ -25,8 +27,11 @@ export interface ThumbState {
   unavailable: string | null;
   /** Keys produced in this session, so cards update before the list refetches. */
   fresh: Record<string, string>;
+  /** How many pictures were stored per project in this session. A project keeps its key when
+   * its source file changes, so the count is what tells a card to read the picture again. */
+  rev: Record<string, number>;
 }
-export const useThumbs = create<ThumbState>(() => ({ running: false, pending: 0, done: 0, failed: 0, unavailable: null, fresh: {} }));
+export const useThumbs = create<ThumbState>(() => ({ running: false, pending: 0, done: 0, failed: 0, unavailable: null, fresh: {}, rev: {} }));
 
 type Mode = 'worker' | 'main' | 'none';
 let mode: Mode | null = null;
@@ -80,13 +85,11 @@ async function detectMode(): Promise<Mode> {
   }
 }
 
+/** The whole mesh of one file, parsed in the mesh worker. The worker speaks in slices
+ * (`ready`, `begin`, `chunk`..., `done`), which are put together again (#123); one that
+ * says nothing is given up on (`parseViaWorker`). */
 function parseInWorker(buffer: ArrayBuffer, ext: string): Promise<import('@/lib/mesh').ParsedMesh> {
-  return new Promise((res, rej) => {
-    const w = new MeshWorker();
-    w.onmessage = (e) => { w.terminate(); if (e.data.ok) res(e.data); else rej(new Error(e.data.error)); };
-    w.onerror = (e) => { w.terminate(); rej(e.error ?? new Error(e.message)); };
-    w.postMessage({ buffer, ext }, [buffer]);
-  });
+  return parseViaWorker(() => new MeshWorker(), buffer, ext);
 }
 
 /** One rendering at a time, whoever asks (the project queue or a file tile): a model is
@@ -125,13 +128,15 @@ async function renderImage(buffer: ArrayBuffer): Promise<ArrayBuffer> {
   return imageToThumb(buffer, mainCanvas);
 }
 
-async function runJob(job: ThumbJob): Promise<void> {
+/** Renders one job and stores the picture. `false` when the engine turned the result away. */
+async function runJob(job: ThumbJob): Promise<boolean> {
   const b = await getBackend();
   let source = job.source;
   if (source === 'embedded') {
     try {
       const key = await b.storeEmbeddedThumbnail(job.project_id);
-      return stored(job.project_id, key);
+      stored(job.project_id, key);
+      return true;
     } catch {
       source = 'render'; // broken/missing preview entry: render the geometry instead
     }
@@ -139,12 +144,20 @@ async function runJob(job: ThumbJob): Promise<void> {
   if (source === 'render' && useThumbs.getState().unavailable) throw Object.assign(new Error(useThumbs.getState().unavailable!), { fatal: true });
   const bytes = await b.readProjectFile(job.project_id, job.rel_path);
   const png = source === 'image' ? await renderImage(bytes) : await renderModel(bytes, extOf(job.rel_path));
-  const key = await b.storeThumbnail(job.project_id, png);
+  // The job says which state of the file the picture is of. Changed since (overwritten while
+  // this ran, and a rescan saw it): the engine stores nothing and hands the project out
+  // again, with the file as it is now (#124).
+  const key = await b.storeThumbnail(job, png);
+  if (key === null) return false;
   stored(job.project_id, key);
+  return true;
 }
 
 function stored(projectId: string, key: string) {
-  useThumbs.setState((s) => ({ fresh: { ...s.fresh, [projectId]: key } }));
+  // The key names the project and its source file, not the picture: after the file changed,
+  // the new picture is stored under the key the old one is cached under (#124).
+  forgetThumbnail(key);
+  useThumbs.setState((s) => ({ fresh: { ...s.fresh, [projectId]: key }, rev: { ...s.rev, [projectId]: (s.rev[projectId] ?? 0) + 1 } }));
   onStored?.(projectId, key);
 }
 
@@ -174,17 +187,19 @@ export async function kickThumbQueue(): Promise<void> {
       let progressed = false;
       for (const job of jobs) {
         try {
-          await exclusive(() => runJob(job));
-          progressed = true;
+          if (await exclusive(() => runJob(job))) progressed = true;
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
           const fatal = (e as { fatal?: boolean }).fatal || mode === 'none';
           if (fatal) { useThumbs.setState({ unavailable: msg }); if (job.source !== 'image') continue; }
-          try { await b.thumbnailFailed(job.project_id, msg); progressed = true; } catch { /* project may be gone */ }
+          // not recorded for a file that changed meanwhile (half a copy fails, the whole file may not)
+          try { if (await b.thumbnailFailed(job, msg)) progressed = true; } catch { /* project may be gone */ }
         }
       }
       await refreshStats();
-      if (!progressed) break; // nothing moved: do not spin on the same jobs
+      // nothing moved: do not spin on the same jobs. A result that was turned away moved
+      // nothing either; the rescan that outdated it has asked for another round (`rerun`).
+      if (!progressed && !rerun) break;
     }
   } finally {
     loopRunning = false;

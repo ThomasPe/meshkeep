@@ -70,11 +70,7 @@ pub fn write(project_dir: &Path, sidecar: &Sidecar, expected: Option<SidecarStam
     }
     let text = serde_yaml_ng::to_string(sidecar).map_err(|e| EngineError::Serde(e.to_string()))?;
     let tmp = project_dir.join(format!(".{SIDECAR_FILE_NAME}.{}.tmp", std::process::id()));
-    fs::write(&tmp, text.as_bytes()).map_err(io_err(&tmp))?;
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(EngineError::Io { path, source: e });
-    }
+    crate::fsutil::write_atomic(&path, &tmp, text.as_bytes())?;
     let meta = fs::metadata(&path).map_err(io_err(&path))?;
     Ok(SidecarStamp::from_meta(&meta))
 }

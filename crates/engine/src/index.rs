@@ -6,7 +6,7 @@
 //! remember which cached PNG belongs to which project (or to which model file of it) and
 //! from which source file state it was made.
 
-use crate::error::Result;
+use crate::error::{EngineError, Result};
 use crate::model::{
     FacetCount, Facets, FileEntry, FileKind, FileThumb, FolderNode, ListQuery, MissingField, Project, ProjectSummary, SidecarState,
     SortKey, TagCount, ThumbJob, ThumbSource, ThumbStats,
@@ -125,6 +125,32 @@ fn thumb_kind_parse(s: &str) -> ThumbSource {
     }
 }
 
+/// Whether an error from opening the index means the file itself is no good (not a database,
+/// corrupt, a schema that statements fail on), as opposed to one that is in use, read-only or
+/// on a disk that is full or gone.
+fn is_damage(e: &EngineError) -> bool {
+    use rusqlite::ErrorCode::*;
+    match e {
+        EngineError::Index(rusqlite::Error::SqliteFailure(err, _)) => !matches!(
+            err.code,
+            DatabaseBusy
+                | DatabaseLocked
+                | PermissionDenied
+                | ReadOnly
+                | SystemIoFailure
+                | DiskFull
+                | CannotOpen
+                | OutOfMemory
+                | OperationInterrupted
+                | FileLockingProtocolFailed
+                | NoLargeFileSupport
+        ),
+        // a value of the wrong type where the schema or its version was read
+        EngineError::Index(_) => true,
+        _ => false,
+    }
+}
+
 /// Size and time of an indexed model file, as a per-file preview is recorded against.
 #[derive(Debug, Clone)]
 pub struct FileState {
@@ -148,11 +174,72 @@ impl Index {
         let conn = Connection::open(path)?;
         Self::init(conn)
     }
+
+    /// `open` for the app's own index file, which is a cache: a file that is damaged or stuck
+    /// in a half-done migration is deleted and made again, empty, and the answer says so
+    /// (`true`), so the caller reads the library anew. It used to stop the app from starting
+    /// (#135). A file that is merely in use or cannot be written is not touched; that error
+    /// comes back as it is.
+    pub fn open_or_rebuild(path: &Path) -> Result<(Index, bool)> {
+        // A file can open and still be damaged: the schema page is whole, a page of `files` or
+        // `projects` is not, and the first list query fails with "database disk image is
+        // malformed" on a start that looked fine. So the pages are read once here.
+        let failed = match Self::open(path).and_then(|index| index.check().map(|()| index)) {
+            Ok(index) => return Ok((index, false)),
+            Err(e) if is_damage(&e) => e,
+            Err(e) => return Err(e),
+        };
+        tracing::warn!("index {} cannot be used ({failed}); building it again", path.display());
+        // it cannot be replaced either: the first error is the one that says why
+        if Self::discard(path).is_err() {
+            return Err(failed);
+        }
+        Ok((Self::open(path)?, true))
+    }
+
+    /// Deletes an index file with what SQLite keeps next to it. The index is a cache: the
+    /// next `open` makes an empty one and a scan fills it.
+    pub fn discard(path: &Path) -> Result<()> {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let file = std::path::PathBuf::from(name);
+            match std::fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(EngineError::Io { path: file, source: e }),
+            }
+        }
+        Ok(())
+    }
     pub fn open_in_memory() -> Result<Index> {
         Self::init(Connection::open_in_memory()?)
     }
+
+    /// Reads every page of the file and says whether the tables and their indexes hold
+    /// together (`PRAGMA quick_check`). An error that `is_damage` knows when they do not.
+    fn check(&self) -> Result<()> {
+        let verdict: String = self.conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        if verdict == "ok" {
+            return Ok(());
+        }
+        Err(EngineError::Index(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some(verdict),
+        )))
+    }
     fn init(conn: Connection) -> Result<Index> {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+        // One transaction for the whole step, the version number included: a crash in the
+        // middle leaves the file as it was. Without it the v2 step could stop after its ALTER
+        // TABLE, and every later start failed on "duplicate column" (#135).
+        let tx = conn.unchecked_transaction()?;
+        Self::migrate(&tx)?;
+        tx.commit()?;
+        Ok(Index { conn, revision: 0 })
+    }
+
+    fn migrate(conn: &Connection) -> Result<()> {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version == 2 {
             // v2 -> v3 adds files.ext; migrate in place so cached thumbnails survive.
@@ -190,8 +277,40 @@ impl Index {
             // one. Previews extracted before that are forgotten, so they are extracted again.
             conn.execute_batch("DELETE FROM thumbs WHERE project_id IN (SELECT id FROM projects WHERE thumb_kind = 'embedded');")?;
         }
+        // Which roots a scan has read into this file is kept in `meta` (`mark_root_scanned`).
+        // An index from before that knows it by its rows: a root with projects was read.
+        let seeded: bool = conn
+            .query_row("SELECT 1 FROM meta WHERE key = 'scan_marks'", [], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !seeded {
+            conn.execute_batch(
+                "INSERT OR IGNORE INTO meta (key, value) SELECT DISTINCT 'scanned:' || root_id, '1' FROM projects;
+                 INSERT OR IGNORE INTO meta (key, value) VALUES ('scan_marks', '1');",
+            )?;
+        }
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
-        Ok(Index { conn, revision: 0 })
+        Ok(())
+    }
+
+    /// Records that a scan has read `root_id` into this index. A root without the mark has
+    /// never been read into it (a new or rebuilt index, a scan that did not finish), and the
+    /// next start reads it whatever its sync mode (`Engine::roots_to_catch_up`).
+    pub fn mark_root_scanned(&mut self, root_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('scanned:' || ?1, '1')",
+            params![root_id],
+        )?;
+        Ok(())
+    }
+
+    /// Whether `mark_root_scanned` was called for `root_id` on this index file.
+    pub fn root_scanned(&self, root_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM meta WHERE key = 'scanned:' || ?1", params![root_id], |_| Ok(()))
+            .optional()?
+            .is_some())
     }
 
     /// See the `revision` field: changes whenever project rows are written.
@@ -369,6 +488,8 @@ impl Index {
 
     pub fn remove_root(&mut self, root_id: &str) -> Result<()> {
         self.revision += 1;
+        self.conn
+            .execute("DELETE FROM meta WHERE key = 'scanned:' || ?1", params![root_id])?;
         self.conn.execute(
             "DELETE FROM projects_fts WHERE id IN (SELECT id FROM projects WHERE root_id = ?1)",
             params![root_id],
@@ -382,6 +503,13 @@ impl Index {
             params![root_id],
         )?;
         self.conn.execute("DELETE FROM projects WHERE root_id = ?1", params![root_id])?;
+        Ok(())
+    }
+
+    /// Takes the star off every project: for a start whose `collections.json`, where the
+    /// favorites live, had to be set aside. The flag here is a copy of that file.
+    pub fn clear_favorites(&mut self) -> Result<()> {
+        self.conn.execute("UPDATE projects SET favorite = 0 WHERE favorite <> 0", [])?;
         Ok(())
     }
 
@@ -760,7 +888,7 @@ impl Index {
     /// for that exact source state. Newest first, so the visible top of the library fills in.
     pub fn thumb_queue(&self, limit: u32) -> Result<Vec<ThumbJob>> {
         let sql = format!(
-            "SELECT p.id, p.thumb_source, p.thumb_kind FROM projects p{THUMB_JOIN} WHERE p.offline = 0 AND p.thumb_source IS NOT NULL AND sf.rel_path IS NOT NULL AND NOT COALESCE({THUMB_VALID}, 0) ORDER BY p.added DESC, p.modified DESC LIMIT ?1"
+            "SELECT p.id, p.thumb_source, p.thumb_kind, sf.size, sf.modified FROM projects p{THUMB_JOIN} WHERE p.offline = 0 AND p.thumb_source IS NOT NULL AND sf.rel_path IS NOT NULL AND NOT COALESCE({THUMB_VALID}, 0) ORDER BY p.added DESC, p.modified DESC LIMIT ?1"
         );
         let mut st = self.conn.prepare(&sql)?;
         let rows = st
@@ -769,6 +897,8 @@ impl Index {
                     project_id: r.get(0)?,
                     rel_path: r.get(1)?,
                     source: thumb_kind_parse(&r.get::<_, String>(2)?),
+                    size: r.get::<_, i64>(3)? as u64,
+                    modified: r.get(4)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1058,6 +1188,16 @@ impl Index {
         self.conn
             .execute("UPDATE thumbs SET project_id = ?2 WHERE project_id = ?1", params![old_id, new_id])?;
         Ok(())
+    }
+
+    /// Forgets the thumbnail records of projects the index no longer has (removed outside the
+    /// app, or with their root). Nothing else drops them, and the sweep of the cache at start
+    /// keeps every PNG that still has a record (#124). Returns how many records went.
+    pub fn prune_thumbs(&mut self) -> Result<usize> {
+        const GONE: &str = "project_id NOT IN (SELECT id FROM projects)";
+        let thumbs = self.conn.execute(&format!("DELETE FROM thumbs WHERE {GONE}"), [])?;
+        let files = self.conn.execute(&format!("DELETE FROM file_thumbs WHERE {GONE}"), [])?;
+        Ok(thumbs + files)
     }
 
     /// Clears every thumbnail record (the PNG files are removed by the engine).

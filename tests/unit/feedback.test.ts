@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { buildIssueUrl, environmentBlock, redactPaths } from '@/features/feedback/feedback';
 import type { AppInfo } from '@/lib/types';
 
-const info: AppInfo = { version: '0.1.0-dev.31', dataDir: 'x', testMode: false, e2eBuild: false, updater: true, store: false, channel: 'dev', os: 'windows', arch: 'x86_64', webview: '142.0.0', osVersion: 'Windows 11 (26100)' };
+const info: AppInfo = { version: '0.1.0-dev.31', dataDir: 'x', testMode: false, e2eBuild: false, updater: true, store: false, channel: 'dev', os: 'windows', arch: 'x86_64', webview: '142.0.0', osVersion: 'Windows 11 (26100)', startupNotices: [] };
 
 describe('feedback', () => {
   it('prefills the bug form by field id', () => {

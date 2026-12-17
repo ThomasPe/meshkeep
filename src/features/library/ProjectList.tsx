@@ -55,7 +55,7 @@ export function ProjectList({ projects, selected, sort, onSort, onSelect, onOpen
             const sel = selected.has(p.id);
             return (
               <ProjectMenu key={p.id} project={p} selection={selection} actions={actions}>
-              <div data-testid="project-row" data-id={p.id} aria-selected={sel} tabIndex={0} onClick={(e) => onSelect(p.id, e)} onContextMenu={(e) => { if (!sel) onSelect(p.id, e); }} onDoubleClick={() => onOpen(p.id)} onKeyDown={(e) => { if (e.key === 'Enter') onOpen(p.id); }}
+              <div data-testid="project-row" data-id={p.id} aria-selected={sel} tabIndex={0} onClick={(e) => onSelect(p.id, e)} onContextMenu={(e) => { if (!sel) onSelect(p.id, e); }} onDoubleClick={() => onOpen(p.id)} onKeyDown={(e) => { if (e.target === e.currentTarget && e.key === 'Enter') onOpen(p.id); }}
                 className={cn('absolute left-0 top-0 grid w-full cursor-default items-center gap-3 border-b border-border px-3 text-sm outline-none hover:bg-secondary/60 focus-visible:bg-secondary', cols, sel && 'bg-accent hover:bg-accent')} style={{ height: ROW, transform: `translateY(${row.start - HEAD}px)` }}>
                 <Thumb thumb={p.thumb} projectId={p.id} className="size-10 overflow-hidden rounded-[10px]" />
                 <div className="min-w-0"><div className="flex min-w-0 items-center gap-1 font-bold"><Truncated text={p.title} />{p.offline && <Badge variant="outline" className="shrink-0">{t('library.offline')}</Badge>}</div><Truncated as="div" text={p.rel_path || '/'} className="font-mono text-[11px] text-muted-foreground" /></div>
@@ -64,7 +64,7 @@ export function ProjectList({ projects, selected, sort, onSort, onSelect, onOpen
                 <div className="text-right text-muted-foreground tabular">{p.file_count}</div>
                 <div className="text-right text-muted-foreground tabular">{formatBytes(p.total_bytes, i18n.language)}</div>
                 <div className="text-right text-muted-foreground tabular">{formatDate(p.modified, i18n.language)}</div>
-                <button type="button" aria-pressed={p.favorite} aria-label={p.favorite ? t('favorites.remove') : t('favorites.add')} onClick={(e) => { e.stopPropagation(); actions.toggleFavorite(p); }} onDoubleClick={(e) => e.stopPropagation()} className={cn('grid size-7 place-items-center justify-self-end rounded-full text-muted-foreground/60 hover:text-warning', p.favorite && 'text-warning')}><Star className={cn('size-4', p.favorite && 'fill-current')} /></button>
+                <button type="button" data-testid="row-favorite" aria-pressed={p.favorite} aria-label={p.favorite ? t('favorites.remove') : t('favorites.add')} onClick={(e) => { e.stopPropagation(); actions.toggleFavorite(p); }} onDoubleClick={(e) => e.stopPropagation()} className={cn('grid size-7 place-items-center justify-self-end rounded-full text-muted-foreground/60 hover:text-warning', p.favorite && 'text-warning')}><Star className={cn('size-4', p.favorite && 'fill-current')} /></button>
               </div>
               </ProjectMenu>
             );

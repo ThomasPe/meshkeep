@@ -69,11 +69,14 @@ describe('Meshkeep (test mode, fixture library)', () => {
   });
 
   it('opens a project and renders the STL in the viewer', async () => {
+    // a change of the search ends the selection (#132), so the project is picked here
+    await (await findCard('Decor/Vase')).click();
     await $('[data-testid="inspector-open"]').click();
     await $('[data-testid="project-page"]').waitForDisplayed();
     await browser.waitUntil(async () => (await $$('[data-testid="viewer-triangles"]')).length > 0, { timeout: 30000, timeoutMsg: 'viewer did not report triangles' });
     const tri = await $('[data-testid="viewer-triangles"]').getText();
     expect(tri).toMatch(/\d+ (triangles|Dreiecke)/);
+    await clearSearch();
   });
 
   it('settings shows the isolated data dir and test mode', async () => {
@@ -174,8 +177,9 @@ describe('Meshkeep D2 (thumbnails, favorites, rename, 3MF)', () => {
     await $('[data-testid="rename-confirm"]').click();
     const renamed = path.join(fixture(), 'Gridfinity/Baseplates E2E');
     await browser.waitUntil(() => fs.existsSync(renamed), { timeout: 10000, timeoutMsg: 'directory was not renamed' });
-    await findCard('Gridfinity/Baseplates E2E');
-    // rename back through the UI so the fixture is left untouched
+    // rename back through the UI so the fixture is left untouched (the new search ended
+    // the selection, #132)
+    await (await findCard('Gridfinity/Baseplates E2E')).click();
     await $('[data-testid="inspector-rename"]').click();
     await $('[data-testid="rename-input"]').waitForDisplayed();
     await $('[data-testid="rename-input"]').setValue('Baseplates');
@@ -273,7 +277,7 @@ describe('Meshkeep D5 (facets, batch edit, settings)', () => {
     await obj.click();
     await browser.waitUntil(async () => (await $('[data-testid="result-count"]').getText()) === '1', { timeout: 10000 });
     expect(await $('[data-testid="project-card"]').getText()).toContain('Arm v4');
-    await $('button[aria-label="clear file type"]').click();
+    await $('[data-testid="filetype-chip"] button').click();
     await browser.waitUntil(async () => Number(await $('[data-testid="result-count"]').getText()) > 1, { timeout: 10000 });
   });
 

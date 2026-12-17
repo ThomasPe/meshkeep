@@ -54,13 +54,14 @@ export function MoveDialog({ projects, onClose, onMoved }: { projects: Target[];
 }
 
 function RootPick({ root, name, dest, setDest, exclude }: { root: LibraryRoot; name: string; dest: Dest | null; setDest: (d: Dest) => void; exclude: string[] }) {
+  const { t } = useTranslation();
   const tree = useFolderTree(root.id);
   const [open, setOpen] = useState(true);
   const active = dest?.rootId === root.id && dest.rel === '';
   return (
     <div>
       <div className={cn('flex h-8 items-center gap-1 rounded-lg px-2 text-sm font-bold', active && 'bg-accent text-accent-foreground')} role="treeitem" aria-selected={active}>
-        <button type="button" aria-label={open ? 'collapse' : 'expand'} className="rounded p-0.5 text-muted-foreground" onClick={() => setOpen((o) => !o)}>{open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}</button>
+        <button type="button" aria-label={open ? t('common.collapse') : t('common.expand')} className="rounded p-0.5 text-muted-foreground" onClick={() => setOpen((o) => !o)}>{open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}</button>
         <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left" onClick={() => setDest({ rootId: root.id, rel: '' })} data-testid="move-root"><HardDrive className="size-4 text-muted-foreground" /><span className="truncate">{name}</span></button>
       </div>
       {open && (tree.data ?? []).map((n) => <FolderPick key={n.rel_path} node={n} depth={1} rootId={root.id} dest={dest} setDest={setDest} exclude={exclude} />)}
@@ -70,6 +71,7 @@ function RootPick({ root, name, dest, setDest, exclude }: { root: LibraryRoot; n
 
 /** Containers only: a project folder cannot hold other projects, so project nodes are left out. */
 function FolderPick({ node, depth, rootId, dest, setDest, exclude }: { node: FolderNode; depth: number; rootId: string; dest: Dest | null; setDest: (d: Dest) => void; exclude: string[] }) {
+  const { t } = useTranslation();
   const [open, setOpen] = useState(depth < 2);
   if (node.is_project || exclude.includes(`${rootId}:${node.rel_path}`)) return null;
   const kids = node.children.filter((c) => !c.is_project && !exclude.includes(`${rootId}:${c.rel_path}`));
@@ -77,7 +79,7 @@ function FolderPick({ node, depth, rootId, dest, setDest, exclude }: { node: Fol
   return (
     <div>
       <div className={cn('flex h-8 items-center gap-1 rounded-lg px-2 text-sm font-medium', active && 'bg-accent text-accent-foreground')} style={{ paddingLeft: 8 + depth * 14 }} role="treeitem" aria-selected={active}>
-        {kids.length > 0 ? <button type="button" aria-label={open ? 'collapse' : 'expand'} className="rounded p-0.5 text-muted-foreground" onClick={() => setOpen((o) => !o)}>{open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}</button> : <span className="w-[18px] shrink-0" />}
+        {kids.length > 0 ? <button type="button" aria-label={open ? t('common.collapse') : t('common.expand')} className="rounded p-0.5 text-muted-foreground" onClick={() => setOpen((o) => !o)}>{open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}</button> : <span className="w-[18px] shrink-0" />}
         <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left" onClick={() => setDest({ rootId, rel: node.rel_path })} data-testid="move-folder" data-rel={node.rel_path}><Folder className="size-4 text-muted-foreground" /><span className="truncate">{node.name}</span></button>
       </div>
       {open && kids.map((c) => <FolderPick key={c.rel_path} node={c} depth={depth + 1} rootId={rootId} dest={dest} setDest={setDest} exclude={exclude} />)}

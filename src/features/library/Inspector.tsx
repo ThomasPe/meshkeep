@@ -12,9 +12,10 @@ import { toSummary, type ProjectActions } from '@/features/library/projectAction
 import { TagEditor } from '@/features/library/TagEditor';
 import { HintChips } from '@/features/library/HintChips';
 import { Thumb } from '@/features/library/Thumb';
+import { useSidecarSave } from '@/features/project/SidecarConflict';
 import { reportError } from '@/lib/errors';
 import { formatBytes, formatDate, initials } from '@/lib/format';
-import { useBatchUpdate, useProject, useRoots, useUpdateMetadata } from '@/lib/queries';
+import { useBatchUpdate, useProject, useRoots } from '@/lib/queries';
 import { navigate } from '@/lib/router';
 import { useUi } from '@/lib/store';
 import type { FacetCount, Facets, ProjectSummary, TagCount } from '@/lib/types';
@@ -35,7 +36,7 @@ export function Inspector({ selectedIds, visible, tagCounts, facets, filterTitle
   const id = selectedIds.length === 1 ? selectedIds[0]! : null;
   const project = useProject(id);
   const roots = useRoots();
-  const update = useUpdateMetadata();
+  const sidecar = useSidecarSave();
   const ui = useUi();
 
   if (selectedIds.length === 0 || (selectedIds.length === 1 && !project.data)) {
@@ -102,15 +103,12 @@ export function Inspector({ selectedIds, visible, tagCounts, facets, filterTitle
   const sidecarBadge = p.sidecar.state === 'ok' ? <Badge variant="success" className="max-w-full" title={t('inspector.sidecarOk')}><span className="truncate">{t('inspector.sidecarOk')}</span></Badge> : p.sidecar.state === 'malformed' ? <Badge variant="warning" className="max-w-full" title={p.sidecar.message}><span className="truncate">{t('inspector.sidecarMalformed')}</span></Badge> : <Badge variant="outline" className="max-w-full" title={t('inspector.sidecarMissing')}><span className="truncate">{t('inspector.sidecarMissing')}</span></Badge>;
   const summary = toSummary(p);
 
-  const saveTags = (tags: string[]) => {
-    update.mutate({ id: p.id, update: { tags, expected_stamp: p.sidecar_stamp ?? null } }, {
-      onSuccess: (np) => toast.success(p.sidecar.state === 'missing' ? t('project.created') : t('project.saved'), { description: np.title }),
-      onError: (e) => reportError(e),
-    });
-  };
+  const created = p.sidecar.state === 'missing';
+  const saveTags = (tags: string[]) => sidecar.save(p.id, { tags, expected_stamp: p.sidecar_stamp ?? null }, (np) => toast.success(created ? t('project.created') : t('project.saved'), { description: np.title }));
 
   return (
     <ScrollArea className="h-full border-l border-border bg-panel" data-testid="inspector">
+      {sidecar.dialog}
       <div className="p-5">
         <Thumb thumb={p.thumb} projectId={p.id} className="mb-3.5 aspect-[5/3] overflow-hidden rounded-[10px]">
           <span className="absolute right-2.5 top-2.5 flex gap-1">
@@ -138,7 +136,7 @@ export function Inspector({ selectedIds, visible, tagCounts, facets, filterTitle
         </dl>
         <HintChips project={p} />
         <Section title={t('inspector.tags')}>
-          <TagEditor tags={p.tags} onChange={saveTags} disabled={p.offline || update.isPending} />
+          <TagEditor tags={p.tags} onChange={saveTags} disabled={p.offline || sidecar.isPending} />
         </Section>
         <Section title={`${t('inspector.files')} · ${p.files.length} · ${formatBytes(p.total_bytes, i18n.language)}`}>
           <div className="grid gap-1">

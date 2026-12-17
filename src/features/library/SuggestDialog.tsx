@@ -188,5 +188,6 @@ function sentItems(s: MetadataSuggestion, t: (k: string, o?: Record<string, unkn
   items.push(t('inspector.suggestSentFiles', { count: s.sent.files }));
   items.push(...s.sent.documents);
   if (s.sent.sidecar) items.push(t('inspector.suggestSentSidecar'));
+  if (s.sent.vocabulary > 0) items.push(t('inspector.suggestSentVocabulary', { count: s.sent.vocabulary }));
   return items;
 }

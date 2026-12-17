@@ -17,6 +17,8 @@ export interface LibraryRoot {
   status: RootStatus;
   last_scan: ScanSummary | null;
   last_error: string | null;
+  /** Which problem `last_error` is, where the window has its own words for it (engine `RootProblem`). */
+  last_error_kind?: 'unreachable' | 'empty' | 'not_watched' | null;
 }
 
 export interface ScanSummary {
@@ -222,7 +224,12 @@ export interface AppInfo {
   arch: string;
   webview: string;
   osVersion: string;
+  /** What the engine had to repair to start (#135); empty on a normal start. */
+  startupNotices: StartupNotice[];
 }
+
+/** A store file that could not be read (set aside as `kept`, defaults apply), or an index made again. */
+export type StartupNotice = { kind: 'store_reset'; file: string; kept: string } | { kind: 'index_rebuilt' };
 
 /** What `export_diagnostics` wrote (APP-8). */
 export interface DiagnosticsReport {
@@ -311,6 +318,9 @@ export interface ThumbJob {
   project_id: string;
   rel_path: string;
   source: ThumbSource;
+  /** Size and time of the source file when the job was handed out; the result goes back with them (#124). */
+  size: number;
+  modified: string;
 }
 
 export interface UpdateInfo {
@@ -387,6 +397,8 @@ export interface AiSent {
   files: number;
   documents: string[];
   sidecar: boolean;
+  /** How many of the library's tags went along as the vocabulary to choose from. */
+  vocabulary: number;
 }
 
 export interface MetadataSuggestion {

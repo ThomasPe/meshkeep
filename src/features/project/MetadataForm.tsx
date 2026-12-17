@@ -3,7 +3,6 @@ import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -11,6 +10,7 @@ import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { TagEditor } from '@/features/library/TagEditor';
+import { SidecarConflictDialog } from '@/features/project/SidecarConflict';
 import { reportError } from '@/lib/errors';
 import { useUpdateMetadata } from '@/lib/queries';
 import { isAppError, type Project, type UpdateMetadata } from '@/lib/types';
@@ -25,7 +25,12 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
   const { t } = useTranslation();
   const update = useUpdateMetadata();
   const [form, setForm] = useState(() => toForm(p));
-  const [conflict, setConflict] = useState<UpdateMetadata | null>(null);
+  // A save that met a changed project.yaml waits here for the user's answer, and nothing is
+  // saved until it is given: closing the dialog (Esc, the X) only puts it away. It used to
+  // end the wait, and auto-save ran into the same conflict a second later, again and again
+  // (#129). The status line then says what is open and brings the dialog back.
+  const [conflict, setConflict] = useState(false);
+  const [asking, setAsking] = useState(false);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   // The form snapshot of a save that failed for another reason than a conflict (a project.yaml
   // that does not parse, a file another program holds), and how often it was tried. The same
@@ -50,13 +55,27 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
     // the fields the user did not touch follow the file. A form without edits becomes `next`.
     else if (sent.current === null) setForm((f) => merge(from.form, f, next));
     setFailed(null); // the file changed: what failed before may work now
+    // An open conflict stays open when the file is read again (the watcher does that a moment
+    // after the other program wrote): the question is the user's to answer (rule 2). Ending it
+    // here let auto-save go on with the new stamp and write the user's value over the other
+    // program's in the same field. Another project is another matter.
+    if (p.id !== from.id) { setConflict(false); setAsking(false); }
   }, [p.id, p.sidecar_stamp?.mtime_unix_nanos, p.sidecar_stamp?.size]); // eslint-disable-line react-hooks/exhaustive-deps
   // "reload" after a conflict drops the local edits right away: if the refetch brings the same
   // stamp back, a still-dirty form would auto-save again and show the dialog in a loop
-  const reload = () => { setConflict(null); sent.current = null; based.current = { id: p.id, form: toForm(p) }; setForm(toForm(p)); onReload(); };
+  const reload = () => { setConflict(false); setAsking(false); sent.current = null; based.current = { id: p.id, form: toForm(p) }; setForm(toForm(p)); onReload(); };
 
   const set = <K extends keyof typeof form>(k: K, v: (typeof form)[K]) => setForm((f) => ({ ...f, [k]: v }));
   const dirty = JSON.stringify(form) !== JSON.stringify(toForm(p));
+  // Nothing left to decide: the file says what the form says. Measured against the file as it
+  // was last read (`based`), not against `p`: for the length of a save `p` holds the values the
+  // save hopes for, and the render that opens the conflict can still see them (the cache takes
+  // them back a timer later). Against `p` that render found nothing to save and closed the
+  // question it had just opened, and the dialog never showed.
+  const formText = JSON.stringify(form);
+  useEffect(() => {
+    if (conflict && formText === JSON.stringify(based.current.form)) { setConflict(false); setAsking(false); }
+  }, [conflict, formText, p.sidecar_stamp?.mtime_unix_nanos, p.sidecar_stamp?.size]);
 
   // `asked`: the user pressed "retry", so the error is shown even if it was shown before
   const save = (force = false, asked = false) => {
@@ -65,10 +84,10 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
     const triedBefore = failed?.snapshot === snapshot ? failed.tries : 0;
     sent.current = snapshot;
     update.mutate({ id: p.id, update: upd }, {
-      onSuccess: () => { setConflict(null); setFailed(null); setSavedAt(Date.now()); },
+      onSuccess: () => { setConflict(false); setAsking(false); setFailed(null); setSavedAt(Date.now()); },
       onError: (e) => {
         sent.current = null;
-        if (isAppError(e) && e.code === 'sidecar_conflict') { setConflict(upd); return; }
+        if (isAppError(e) && e.code === 'sidecar_conflict') { setConflict(true); setAsking(true); return; }
         setFailed({ snapshot, tries: triedBefore + 1 });
         // said once per state: a retry that fails the same way shows in the status line
         if (triedBefore === 0 || asked) reportError(e);
@@ -81,7 +100,7 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
   // whose save failed is tried again after `RETRY_AFTER_MS`, then waits for an edit or "retry".
   const saveRef = useRef(save);
   saveRef.current = save;
-  const blocked = update.isPending || !!conflict || p.offline;
+  const blocked = update.isPending || conflict || p.offline;
   const failedTries = dirty && failed?.snapshot === JSON.stringify(form) ? failed.tries : 0;
   const wait = !dirty || blocked ? null : failedTries === 0 ? 1000 : RETRY_AFTER_MS[failedTries - 1] ?? null;
   useEffect(() => {
@@ -93,7 +112,7 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
     if (e.relatedTarget && e.currentTarget.contains(e.relatedTarget as Node)) return;
     if (dirty && !blocked && failedTries === 0) saveRef.current();
   };
-  const status = update.isPending ? 'saving' : failedTries > RETRY_AFTER_MS.length ? 'failed' : failedTries > 0 ? 'retrying' : dirty ? 'pending' : savedAt ? 'saved' : 'idle';
+  const status = update.isPending ? 'saving' : conflict ? 'conflict' : failedTries > RETRY_AFTER_MS.length ? 'failed' : failedTries > 0 ? 'retrying' : dirty ? 'pending' : savedAt ? 'saved' : 'idle';
 
   return (
     <form className="grid gap-4" onSubmit={(e) => { e.preventDefault(); if (dirty && !blocked) save(); }} onBlur={onBlur} data-testid="metadata-form">
@@ -126,8 +145,9 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
       <Field label={t('project.notes')}><Input value={form.notes} placeholder={t('project.notesPlaceholder')} onChange={(e) => set('notes', e.target.value)} data-testid="field-notes" /></Field>
       <div className="flex items-center gap-3">
         <span className="inline-flex h-9 items-center gap-1.5 text-xs font-semibold text-muted-foreground" data-testid="autosave-status" data-state={status} aria-live="polite">
-          {status === 'saving' ? <><Loader2 className="size-3.5 animate-spin" />{t('project.autosave.saving')}</> : status === 'pending' ? <><CloudUpload className="size-3.5" />{t('project.autosave.pending')}</> : status === 'retrying' ? <><CloudOff className="size-3.5 text-warning" />{t('project.autosave.retrying')}</> : status === 'failed' ? <><CloudOff className="size-3.5 text-warning" />{t('project.autosave.failed')}</> : status === 'saved' ? <><Check className="size-3.5 text-success" />{t('project.autosave.saved')}</> : <>{t('project.autosave.idle')}</>}
+          {status === 'saving' ? <><Loader2 className="size-3.5 animate-spin" />{t('project.autosave.saving')}</> : status === 'pending' ? <><CloudUpload className="size-3.5" />{t('project.autosave.pending')}</> : status === 'retrying' ? <><CloudOff className="size-3.5 text-warning" />{t('project.autosave.retrying')}</> : status === 'failed' ? <><CloudOff className="size-3.5 text-warning" />{t('project.autosave.failed')}</> : status === 'conflict' ? <><CloudOff className="size-3.5 text-warning" />{t('project.autosave.conflict')}</> : status === 'saved' ? <><Check className="size-3.5 text-success" />{t('project.autosave.saved')}</> : <>{t('project.autosave.idle')}</>}
         </span>
+        {status === 'conflict' && <Button type="button" size="sm" variant="outline" onClick={() => setAsking(true)} data-testid="autosave-resolve">{t('project.autosave.resolve')}</Button>}
         {(status === 'retrying' || status === 'failed') && <Button type="button" size="sm" variant="outline" disabled={blocked} onClick={() => save(false, true)} data-testid="autosave-retry">{t('common.retry')}</Button>}
         <Tooltip>
           <TooltipTrigger asChild><button type="button" aria-label={t('project.saveHint')} className="rounded-full p-1 text-muted-foreground hover:bg-secondary hover:text-foreground" data-testid="save-hint"><Info className="size-4" /></button></TooltipTrigger>
@@ -135,15 +155,7 @@ export function MetadataForm({ project: p, onReload }: { project: Project; onRel
         </Tooltip>
       </div>
 
-      <Dialog open={!!conflict} onOpenChange={(o) => !o && setConflict(null)}>
-        <DialogContent data-testid="conflict-dialog">
-          <DialogHeader><DialogTitle>{t('project.conflictTitle')}</DialogTitle><DialogDescription>{t('project.conflictBody')}</DialogDescription></DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={reload}>{t('project.reload')}</Button>
-            <Button variant="destructive" onClick={() => save(true)}>{t('project.overwrite')}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <SidecarConflictDialog open={conflict && asking} busy={update.isPending} onReload={reload} onOverwrite={() => save(true)} onClose={() => setAsking(false)} />
     </form>
   );
 }

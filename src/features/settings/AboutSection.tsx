@@ -48,7 +48,7 @@ export function AboutSection() {
 
       <Card title={t('settings.about')}>
         <dl className="grid grid-cols-[120px_minmax(0,1fr)] gap-x-3 gap-y-2 text-[13px]">
-          <dt className="text-muted-foreground">{t('settings.version')}</dt><dd className="font-semibold">{info.data?.version} {info.data?.testMode && <Badge variant="warning">{t('settings.testMode')}</Badge>} {info.data?.e2eBuild && <Badge variant="outline">e2e</Badge>} {info.data?.store && <Badge variant="accent">Store</Badge>} {info.data?.channel && <Badge variant="outline" data-testid="channel-badge">{t('settings.channel', { channel: info.data.channel })}</Badge>}</dd>
+          <dt className="text-muted-foreground">{t('settings.version')}</dt><dd className="font-semibold">{info.data?.version} {info.data?.testMode && <Badge variant="warning">{t('settings.testMode')}</Badge>} {info.data?.e2eBuild && <Badge variant="outline">e2e</Badge>} {info.data?.store && <Badge variant="accent">{t('settings.storeBuild')}</Badge>} {info.data?.channel && <Badge variant="outline" data-testid="channel-badge">{t('settings.channel', { channel: info.data.channel })}</Badge>}</dd>
           <dt className="text-muted-foreground">{t('settings.dataDir')}</dt><dd className="break-all font-mono text-xs" data-testid="data-dir">{info.data?.dataDir}</dd>
           <dt className="text-muted-foreground">{t('settings.webview')}</dt><dd className="font-semibold">{info.data?.webview} · {info.data?.os} {info.data?.arch}</dd>
         </dl>

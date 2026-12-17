@@ -34,8 +34,18 @@ candidate features, and which slice to build first. It does not decide the provi
    writes") extends to "AI never writes".
 3. **Send little, say what is sent.** Inputs are the thumbnail PNG (downscaled, at most
    512 px), file names and sizes, the sidecar text, README and license text, project
-   images on request. Model geometry (STL/OBJ/3MF bytes) is never uploaded. The dialog
-   that triggers a call names what leaves the machine.
+   images on request, and the tags the library already uses (the vocabulary principle 4
+   asks the model to choose from; at most 150, the most used first). "README and license
+   text" is decided by the file's name (`README`, `LICENSE`, `LICENCE` or `COPYING`, as
+   `.md`, `.txt` or without an extension; alone, or followed by a language on a README and
+   by a license's name on a license, as in `README.de.md` and `LICENSE-MIT`), READMEs
+   first, two files at most: no other text file of the project is read for a request,
+   however it is named, and a name that only begins with one of the words
+   (`license_keys.txt`) is such an other file. The project's folder
+   name is sent, its place in the library (the path above it) is not. Model geometry
+   (STL/OBJ/3MF bytes) is never uploaded. The dialog that triggers a call names what
+   leaves the machine, and the answer comes with a report of what was sent (`AiSent`),
+   the vocabulary included.
 4. **Structured output, validated locally.** Every call requests JSON against a fixed
    schema (tags from the existing vocabulary plus a short list of new ones, SPDX license
    enum, boolean `supports_required`, …) and the engine validates it with `serde` before

@@ -43,6 +43,36 @@ pub struct LibraryRoot {
     /// Last sync problem (scan failure, watcher that could not start); cleared by a good scan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Which problem `last_error` is, for the ones the window has its own words for. The
+    /// message is English and made here; shown as it was, it stood untranslated in a German
+    /// window (#154). Set and cleared together with `last_error` (`set_problem`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_kind: Option<RootProblem>,
+}
+
+/// The sync problems of a root that the window names itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootProblem {
+    /// The folder is not there or cannot be listed.
+    Unreachable,
+    /// The folder is there and empty where projects are known (a share that is not mounted).
+    Empty,
+    /// The folder is in watch mode and no watcher could be started on it.
+    NotWatched,
+}
+
+impl LibraryRoot {
+    /// Records a sync problem: the message, and its kind where it is one of `RootProblem`.
+    pub fn set_problem(&mut self, kind: Option<RootProblem>, message: String) {
+        self.last_error = Some(message);
+        self.last_error_kind = kind;
+    }
+
+    pub fn clear_problem(&mut self) {
+        self.last_error = None;
+        self.last_error_kind = None;
+    }
 }
 
 /// Compact record of a scan, kept per root in `roots.json` for the status view.
@@ -334,6 +364,11 @@ pub struct ThumbJob {
     pub project_id: String,
     pub rel_path: String,
     pub source: ThumbSource,
+    /// Size and time of the source file as the index had them when the job was handed out.
+    /// The result comes back with them (`Engine::store_thumbnail_of`): a picture or a failure
+    /// made from a file that has changed since is not recorded for the new state (#124).
+    pub size: u64,
+    pub modified: String,
 }
 
 /// The cached preview of one model file inside a project (VIEW-8). Files without an entry

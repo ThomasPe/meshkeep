@@ -22,7 +22,10 @@ interface UiState {
   license: string | null;
   material: string | null;
   fileType: string | null;
+  /** Order of the library views. Never `collection`: that order exists inside a collection only. */
   sort: SortKey;
+  /** Order inside a manual collection, kept apart (#130); starts as the manual order. */
+  collectionSort: SortKey;
   view: ViewMode;
   /** How the Files tab of a project shows its files (VIEW-8). */
   filesView: ViewMode;
@@ -37,6 +40,7 @@ interface UiState {
   setMaterial: (c: string | null) => void;
   setFileType: (c: string | null) => void;
   setSort: (s: SortKey) => void;
+  setCollectionSort: (s: SortKey) => void;
   setView: (v: ViewMode) => void;
   setFilesView: (v: ViewMode) => void;
   setTile: (n: number) => void;
@@ -44,8 +48,8 @@ interface UiState {
   clearFilters: () => void;
 }
 
-const persisted = (() => { try { return JSON.parse(localStorage.getItem('mm.ui') ?? '{}') as Partial<Pick<UiState, 'view' | 'tile' | 'sort' | 'filesView'>>; } catch { return {}; } })();
-const persist = (s: Partial<Pick<UiState, 'view' | 'tile' | 'sort' | 'filesView'>>) => { try { const cur = JSON.parse(localStorage.getItem('mm.ui') ?? '{}'); localStorage.setItem('mm.ui', JSON.stringify({ ...cur, ...s })); } catch { /* ignore */ } };
+const persisted = (() => { try { return JSON.parse(localStorage.getItem('mm.ui') ?? '{}') as Partial<Pick<UiState, 'view' | 'tile' | 'sort' | 'collectionSort' | 'filesView'>>; } catch { return {}; } })();
+const persist = (s: Partial<Pick<UiState, 'view' | 'tile' | 'sort' | 'collectionSort' | 'filesView'>>) => { try { const cur = JSON.parse(localStorage.getItem('mm.ui') ?? '{}'); localStorage.setItem('mm.ui', JSON.stringify({ ...cur, ...s })); } catch { /* ignore */ } };
 
 export const useUi = create<UiState>((set) => ({
   filter: { kind: 'all' },
@@ -55,25 +59,30 @@ export const useUi = create<UiState>((set) => ({
   license: null,
   material: null,
   fileType: null,
-  sort: persisted.sort ?? 'modified',
+  // builds before #130 stored the manual order here, where no other view could show it
+  sort: persisted.sort && persisted.sort !== 'collection' ? persisted.sort : 'modified',
+  collectionSort: persisted.collectionSort ?? 'collection',
   view: persisted.view ?? 'grid',
   filesView: persisted.filesView === 'grid' ? 'grid' : 'list',
   tile: persisted.tile ?? 230,
   selected: [],
   setFilter: (filter) => set({ filter, selected: [] }),
-  toggleTag: (t) => set((s) => ({ tags: s.tags.includes(t) ? s.tags.filter((x) => x !== t) : [...s.tags, t] })),
-  removeTag: (t) => set((s) => ({ tags: s.tags.filter((x) => x !== t) })),
-  setText: (text) => set({ text }),
+  // Every change of what is listed ends the selection (#132): a project that is filtered out
+  // must not stay selected, where Delete and Rename would still act on it unseen.
+  toggleTag: (t) => set((s) => ({ tags: s.tags.includes(t) ? s.tags.filter((x) => x !== t) : [...s.tags, t], selected: [] })),
+  removeTag: (t) => set((s) => ({ tags: s.tags.filter((x) => x !== t), selected: [] })),
+  setText: (text) => set((s) => (s.text === text ? s : { text, selected: [] })),
   setCreator: (creator) => set({ creator, selected: [] }),
   setLicense: (license) => set({ license, selected: [] }),
   setMaterial: (material) => set({ material, selected: [] }),
   setFileType: (fileType) => set({ fileType, selected: [] }),
-  setSort: (sort) => { persist({ sort }); set({ sort }); },
+  setSort: (sort) => { if (sort === 'collection') return; persist({ sort }); set({ sort }); },
+  setCollectionSort: (collectionSort) => { persist({ collectionSort }); set({ collectionSort }); },
   setView: (view) => { persist({ view }); set({ view }); },
   setFilesView: (filesView) => { persist({ filesView }); set({ filesView }); },
   setTile: (tile) => { persist({ tile }); set({ tile }); },
   select: (selected) => set({ selected }),
-  clearFilters: () => set({ tags: [], text: '', creator: null, license: null, material: null, fileType: null }),
+  clearFilters: () => set({ tags: [], text: '', creator: null, license: null, material: null, fileType: null, selected: [] }),
 }));
 
 /** OS notifications for background work (APP-4); a per-machine preference, so it lives in localStorage. */

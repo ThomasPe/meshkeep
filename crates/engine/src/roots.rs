@@ -21,27 +21,30 @@ fn schema_v1() -> u32 {
 pub struct RootsStore {
     path: PathBuf,
     roots: Vec<LibraryRoot>,
+    /// `roots.json` did not parse at start: the name its content was kept under.
+    set_aside: Option<String>,
 }
 
 impl RootsStore {
     pub fn open(data_dir: &Path) -> Result<RootsStore> {
         fs::create_dir_all(data_dir).map_err(io_err(data_dir))?;
         let path = data_dir.join("roots.json");
-        let roots = match fs::read_to_string(&path) {
-            Ok(text) => {
-                let mut roots = serde_json::from_str::<RootsFile>(&text)
-                    .map_err(|e| EngineError::Serde(format!("roots.json: {e}")))?
-                    .roots;
-                // Roots saved by earlier builds may carry Windows' verbatim prefix (`\\?\C:\...`).
-                for r in &mut roots {
-                    r.path = dunce::simplified(&r.path).to_path_buf();
-                }
-                roots
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(EngineError::Io { path, source: e }),
-        };
-        Ok(RootsStore { path, roots })
+        let store = crate::fsutil::read_store::<RootsFile>(&path)?;
+        let mut roots = store.value.roots;
+        // Roots saved by earlier builds may carry Windows' verbatim prefix (`\\?\C:\...`).
+        for r in &mut roots {
+            r.path = dunce::simplified(&r.path).to_path_buf();
+        }
+        Ok(RootsStore {
+            path,
+            roots,
+            set_aside: store.set_aside,
+        })
+    }
+
+    /// See `fsutil::read_store`: `Some` when the file was broken and the list starts empty.
+    pub fn set_aside(&self) -> Option<&str> {
+        self.set_aside.as_deref()
     }
 
     pub fn list(&self) -> &[LibraryRoot] {
@@ -72,6 +75,7 @@ impl RootsStore {
             status: RootStatus::Online,
             last_scan: None,
             last_error: None,
+            last_error_kind: None,
         };
         self.roots.push(root.clone());
         self.save()?;
@@ -144,8 +148,6 @@ impl RootsStore {
             roots: self.roots.clone(),
         })
         .map_err(|e| EngineError::Serde(e.to_string()))?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, text).map_err(io_err(&tmp))?;
-        fs::rename(&tmp, &self.path).map_err(io_err(&self.path))
+        crate::fsutil::write_atomic(&self.path, &self.path.with_extension("json.tmp"), text.as_bytes())
     }
 }

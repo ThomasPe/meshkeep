@@ -20,7 +20,7 @@ test('settings: the AI card stores endpoint and model, the key only as a flag, a
   await page.goto('/#/settings/ai');
   const card = page.getByTestId('ai-key-status');
   await expect(card).toHaveAttribute('data-state', 'missing');
-  await expect(page.getByTestId('ai-sent')).toContainText('Model files never do');
+  await expect(page.getByTestId('ai-sent')).toContainText('Model files and other text files never do');
   // no key: the test button is disabled, nothing can be sent
   await expect(page.getByTestId('ai-test')).toBeDisabled();
   // endpoint and model

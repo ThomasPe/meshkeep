@@ -16,6 +16,7 @@ export function createTauriBackend(): Backend {
     scanRoot: (id) => invoke('scan_root', { id }),
     listProjects: (query) => invoke('list_projects', { query }),
     getProject: (id) => invoke('get_project', { id }),
+    reloadProject: (id) => invoke('reload_project', { id }),
     tagCounts: (rootId) => invoke('tag_counts', { rootId: rootId ?? null }),
     facets: (rootId) => invoke('facets', { rootId: rootId ?? null }),
     batchUpdateMetadata: (projectIds, update) => invoke('batch_update_metadata', { projectIds, update }),
@@ -53,10 +54,10 @@ export function createTauriBackend(): Backend {
     deleteFile: (projectId, relPath) => invoke('delete_file', { projectId, relPath }),
     thumbQueue: (limit) => invoke('thumb_queue', { limit: limit ?? null }),
     thumbStats: () => invoke('thumb_stats'),
-    // raw body (no JSON, no base64); the id rides in an ASCII-safe header
-    storeThumbnail: (projectId, png) => invoke<string>('store_thumbnail', new Uint8Array(png), { headers: { 'x-project-id': encodeURIComponent(projectId) } }),
+    // raw body (no JSON, no base64); the job rides in an ASCII-safe header
+    storeThumbnail: (job, png) => invoke<string | null>('store_thumbnail', new Uint8Array(png), { headers: { 'x-thumb-job': encodeURIComponent(JSON.stringify(job)) } }),
     storeEmbeddedThumbnail: (projectId) => invoke('store_embedded_thumbnail', { projectId }),
-    thumbnailFailed: (projectId, reason) => invoke('thumbnail_failed', { projectId, reason }),
+    thumbnailFailed: (job, reason) => invoke('thumbnail_failed', { job, reason }),
     readThumbnail: (key) => invoke<ArrayBuffer>('read_thumbnail', { key }),
     fileThumbs: (projectId) => invoke('file_thumbs', { projectId }),
     storeFileThumbnail: (projectId, relPath, png) => invoke<string>('store_file_thumbnail', new Uint8Array(png), { headers: { 'x-project-id': encodeURIComponent(projectId), 'x-rel-path': encodeURIComponent(relPath) } }),

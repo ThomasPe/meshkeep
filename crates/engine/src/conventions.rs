@@ -159,12 +159,7 @@ pub fn write_text(root: &Path, text: &str) -> Result<()> {
     let dir = path.parent().expect("conventions path has a parent");
     std::fs::create_dir_all(dir).map_err(io_err(dir))?;
     let tmp = dir.join(format!(".conventions.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text.as_bytes()).map_err(io_err(&tmp))?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(EngineError::Io { path, source: e });
-    }
-    Ok(())
+    crate::fsutil::write_atomic(&path, &tmp, text.as_bytes())
 }
 
 /// A sensible starter set, offered by the settings card for a root without a file.
