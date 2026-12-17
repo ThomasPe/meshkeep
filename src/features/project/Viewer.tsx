@@ -10,7 +10,7 @@ import { FileThumb } from '@/features/project/FileThumb';
 import { useChooseThumbnail } from '@/features/project/useChooseThumbnail';
 import { isAppError, type FileEntry, type Project } from '@/lib/types';
 import { parseModel, PREVIEWABLE } from '@/lib/mesh';
-import { srgbToLinear } from '@/lib/mesh/types';
+import { MeshError, srgbToLinear } from '@/lib/mesh/types';
 import type { FileThumbListing } from '@/lib/thumbs/useFileThumb';
 import { cn } from '@/lib/utils';
 import MeshWorker from '@/workers/mesh-worker?worker';
@@ -72,7 +72,7 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
     const next = models[Math.max(0, Math.min(models.length - 1, to))];
     if (next && next.rel_path !== current) { focusChosen.current = true; onSelect(next.rel_path); }
   };
-  const [status, setStatus] = useState<{ kind: 'idle' | 'loading' | 'ready' | 'error' | 'unsupported'; text?: string; triangles?: number; percent?: number; detail?: string }>({ kind: 'idle' });
+  const [status, setStatus] = useState<{ kind: 'idle' | 'loading' | 'ready' | 'error' | 'unsupported'; text?: string; triangles?: number; missing?: number; percent?: number; detail?: string }>({ kind: 'idle' });
   const [attempt, setAttempt] = useState(0);
   const [slow, setSlow] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -233,6 +233,7 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
       // range grows per slice, so big files appear progressively instead of after a freeze.
       // A watchdog catches a worker that never answers (blocked script, crashed thread) and
       // parses on the main thread instead, so the viewer never stays on "reading" forever.
+      let missing = 0;
       await new Promise<void>((res, rej) => {
         let geom: THREE.BufferGeometry | null = null;
         let pos: THREE.BufferAttribute | null = null;
@@ -297,13 +298,15 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
             if (geom) frameTo(geom);
             s.frame();
             log('info', `done, ${m.triangles} triangles, parse ${Math.round(m.parseMs)} ms`);
+            missing = m.missing ?? 0;
+            if (missing > 0) log('warn', `the file is cut short: ${missing} of ${m.triangles + missing} triangles are missing`);
             res();
           } else if (m.type === 'error') {
             settled = true;
             if (watchdog) clearTimeout(watchdog);
             worker?.terminate(); worker = null;
             log('error', `parse failed: ${m.error}`);
-            rej(new Error(m.error));
+            rej(m.code ? new MeshError(m.code, m.error) : new Error(m.error));
           }
         };
         const mainThread = (reason: string) => {
@@ -314,8 +317,8 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
             const m = parseModel(buf, ext);
             handle({ type: 'begin', triangles: m.triangles });
             handle({ type: 'chunk', offset: 0, triangles: m.triangles, positions: m.positions, normals: m.normals });
-            handle({ type: 'done', triangles: m.triangles, parseMs: 0 });
-          } catch (err) { handle({ type: 'error', error: err instanceof Error ? err.message : String(err) }); }
+            handle({ type: 'done', triangles: m.triangles, parseMs: 0, missing: m.missing });
+          } catch (err) { handle({ type: 'error', error: err instanceof Error ? err.message : String(err), code: err instanceof MeshError ? err.code : undefined }); }
         };
         // 4 s for the worker script to boot, then 30 s between messages while it parses
         const arm = () => { if (watchdog) clearTimeout(watchdog); watchdog = setTimeout(() => { if (!settled) mainThread(booted ? 'no answer within 30 s' : 'worker did not boot within 4 s'); }, booted ? 30_000 : 4_000); };
@@ -330,11 +333,13 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
       });
       if (cancelled) return;
       clearTimeout(slowTimer); setSlow(false);
-      setStatus({ kind: 'ready', triangles: s.mesh ? (s.mesh.geometry.drawRange.count / 3) : 0 });
+      setStatus({ kind: 'ready', triangles: s.mesh ? (s.mesh.geometry.drawRange.count / 3) : 0, missing });
     })().catch((e) => {
       const msg = isAppError(e) ? e.message : e instanceof Error ? e.message : String(e);
       log('error', `failed: ${msg}`);
-      if (!cancelled) { clearTimeout(slowTimer); setSlow(false); clear(); setStatus({ kind: 'error', text: msg }); }
+      // a file that is no model is said in the user's language; the English reason is in the log
+      const text = e instanceof MeshError ? t(`project.meshError.${e.code}`) : msg;
+      if (!cancelled) { clearTimeout(slowTimer); setSlow(false); clear(); setStatus({ kind: 'error', text }); }
     });
     return () => { cancelled = true; clearTimeout(slowTimer); worker?.terminate(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -366,6 +371,7 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
       <div className="absolute left-3 right-3 bottom-3 flex items-center gap-3 text-xs font-semibold text-muted-foreground">
         {currentFile && <span className="max-w-[min(260px,60%)] truncate rounded-full bg-card px-3 py-1 shadow-card" title={currentFile.rel_path} data-testid="viewer-file">{currentFile.name}</span>}
         {status.kind === 'ready' && <span data-testid="viewer-triangles">{t('project.triangles', { count: status.triangles ?? 0 })}</span>}
+        {status.kind === 'ready' && !!status.missing && <span className="truncate text-warning" title={t('project.incompleteHint')} data-testid="viewer-incomplete">{t('project.incomplete', { count: status.missing })}</span>}
         <span className="ml-auto hidden sm:inline">{t('project.viewerHint')}</span>
         <Button size="icon-sm" variant="outline" onClick={() => void captureAsThumbnail()} disabled={status.kind !== 'ready' || offline || capturing} title={t('project.setViewThumbnail')} aria-label={t('project.setViewThumbnail')} data-testid="viewer-set-thumbnail"><Camera /></Button>
         <Button size="icon-sm" variant="outline" onClick={reset} title={t('project.resetView')} aria-label={t('project.resetView')}><RotateCcw /></Button>

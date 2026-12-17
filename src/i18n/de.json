@@ -222,6 +222,13 @@
     "loadingProgress": "{{name}} · {{percent}} %",
     "parsing": "{{name}} · wird gelesen…",
     "workerFallback": "Der Hintergrund-Parser antwortet nicht; es wird im Vordergrund gelesen (langsamer).",
+    "incomplete_one": "Datei abgeschnitten: {{count}} Dreieck fehlt",
+    "incomplete_other": "Datei abgeschnitten: {{count}} Dreiecke fehlen",
+    "incompleteHint": "Die Datei endet vor dem letzten Dreieck, das sie ankündigt, etwa nach einem abgebrochenen Download. Angezeigt wird, was vorhanden ist.",
+    "meshError": {
+      "stl_empty": "Diese STL-Datei enthält keine Dreiecke.",
+      "stl_not_stl": "Diese Datei heißt wie ein STL-Modell, ist aber keines."
+    },
     "retry": "Erneut versuchen",
     "autosave": {
       "idle": "Wird automatisch gespeichert",
