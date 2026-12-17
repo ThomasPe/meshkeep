@@ -5,18 +5,19 @@
 // for a reply this protocol never sends, and every model failed there (#123).
 import { parseModel } from '@/lib/mesh';
 import { parseStlProgressive } from '@/lib/mesh/stl';
-import type { ParsedMesh } from '@/lib/mesh/types';
+import { MeshError, type MeshErrorCode, type ParsedMesh } from '@/lib/mesh/types';
 
 /**
  * `ready` once when the worker script runs, then per file
- * `begin` -> `chunk`* -> `done`, or `error`.
+ * `begin` -> `chunk`* -> `done`, or `error`. `missing` counts the triangles a file cut short
+ * announces but does not hold; `code` names an error the window has words for.
  */
 export type MeshWorkerMessage =
   | { type: 'ready' }
   | { type: 'begin'; triangles: number }
   | { type: 'chunk'; offset: number; triangles: number; positions: Float32Array; normals: Float32Array; colors?: Float32Array }
-  | { type: 'done'; triangles: number; parseMs: number }
-  | { type: 'error'; error: string };
+  | { type: 'done'; triangles: number; parseMs: number; missing?: number }
+  | { type: 'error'; error: string; code?: MeshErrorCode };
 
 /** Parses one file and reports it through `post`. Binary STL comes in slices, so a viewer can
  * draw while the rest is read (VIEW-1); other formats arrive as one slice. Never throws. */
@@ -24,21 +25,24 @@ export function streamModel(buffer: ArrayBuffer, ext: string, post: (m: MeshWork
   const t0 = performance.now();
   try {
     let triangles = 0;
+    let missing = 0;
     if (ext.toLowerCase() === 'stl') {
       let begun = false;
-      triangles = parseStlProgressive(buffer, (c, total) => {
+      triangles = parseStlProgressive(buffer, (c, total, absent) => {
+        missing = absent;
         if (!begun) { post({ type: 'begin', triangles: total }, []); begun = true; }
         post({ type: 'chunk', offset: c.offset, triangles: c.triangles, positions: c.positions, normals: c.normals }, [c.positions.buffer, c.normals.buffer]);
       });
     } else {
       const m = parseModel(buffer, ext);
       triangles = m.triangles;
+      missing = m.missing ?? 0;
       post({ type: 'begin', triangles }, []);
       post({ type: 'chunk', offset: 0, triangles, positions: m.positions, normals: m.normals, colors: m.colors }, [m.positions.buffer, m.normals.buffer, ...(m.colors ? [m.colors.buffer] : [])]);
     }
-    post({ type: 'done', triangles, parseMs: performance.now() - t0 }, []);
+    post({ type: 'done', triangles, parseMs: performance.now() - t0, ...(missing > 0 ? { missing } : {}) }, []);
   } catch (err) {
-    post({ type: 'error', error: err instanceof Error ? err.message : String(err) }, []);
+    post({ type: 'error', error: err instanceof Error ? err.message : String(err), ...(err instanceof MeshError ? { code: err.code } : {}) }, []);
   }
 }
 
@@ -115,9 +119,9 @@ export function collectMesh(): (m: MeshWorkerMessage) => ParsedMesh | null {
         return null;
       case 'done':
         if (!positions || !normals) throw new Error('mesh worker finished without a mesh');
-        return { positions, normals, triangles: total, ...(colors ? { colors } : {}) };
+        return { positions, normals, triangles: total, ...(colors ? { colors } : {}), ...(m.missing ? { missing: m.missing } : {}) };
       case 'error':
-        throw new Error(m.error);
+        throw m.code ? new MeshError(m.code, m.error) : new Error(m.error);
     }
   };
 }

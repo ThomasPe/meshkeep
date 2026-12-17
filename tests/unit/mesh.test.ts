@@ -5,7 +5,7 @@ import { generate3mf, generateObj, generateStl } from '@/lib/mesh/generate';
 import { parseObj } from '@/lib/mesh/obj';
 import { parse3mf, parseModelXml } from '@/lib/mesh/threemf';
 import { collectMesh, parseViaWorker, streamModel, WORKER_BOOT_MS, WORKER_SILENCE_MS, type MeshWorkerMessage } from '@/lib/mesh/stream';
-import { computeFlatNormals, type ParsedMesh } from '@/lib/mesh/types';
+import { computeFlatNormals, MeshError, type ParsedMesh } from '@/lib/mesh/types';
 
 const bounds = (p: Float32Array) => {
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
@@ -158,6 +158,67 @@ describe('STL format detection (#142)', () => {
     const n = parseStlProgressive(truncated, (chunk) => sizes.push(chunk.triangles), 50);
     expect(n).toBe(parseModel(exact, 'stl').triangles - 1);
     expect(sizes.reduce((sum, size) => sum + size, 0)).toBe(n);
+  });
+
+  it('says how many triangles a file cut short is missing, and nothing for a whole one', async () => {
+    const { parseStlProgressive } = await import('@/lib/mesh/stl');
+    const exact = generateStl(100, 3);
+    const all = parseModel(exact, 'stl').triangles;
+    const cut = exact.slice(0, exact.byteLength - 50 * 7 - 20); // seven triangles and a part of the eighth
+    expect(parseModel(cut, 'stl').missing).toBe(8);
+    expect(parseModel(cut, 'stl').triangles).toBe(all - 8);
+    expect(parseModel(exact, 'stl').missing).toBeUndefined();
+    const padded = new Uint8Array(exact.byteLength + 3);
+    padded.set(new Uint8Array(exact));
+    expect(parseModel(padded.buffer as ArrayBuffer, 'stl').missing).toBeUndefined();
+    const told: number[] = [];
+    parseStlProgressive(cut, (_chunk, _total, missing) => told.push(missing), 50);
+    expect(new Set(told)).toEqual(new Set([8]));
+    parseStlProgressive(exact, (_chunk, _total, missing) => told.push(missing), 50);
+    expect(told.at(-1)).toBe(0);
+  });
+
+  it('reads the records behind a count that was never written', async () => {
+    const { parseStlProgressive } = await import('@/lib/mesh/stl');
+    const exact = generateStl(100, 3);
+    const whole = parseModel(exact, 'stl');
+    const uncounted = exact.slice(0);
+    new DataView(uncounted).setUint32(80, 0, true);
+    const mesh = parseModel(uncounted, 'stl');
+    expect(mesh.triangles).toBe(whole.triangles);
+    expect(mesh.missing).toBeUndefined();
+    expect(mesh.positions).toEqual(whole.positions);
+    expect(parseStlProgressive(uncounted, () => {})).toBe(whole.triangles);
+  });
+
+  it('refuses a binary file without a triangle, like a text without a facet', async () => {
+    const { parseStlProgressive } = await import('@/lib/mesh/stl');
+    const text = (value: string) => new TextEncoder().encode(value).buffer as ArrayBuffer;
+    const code = (run: () => unknown) => { try { run(); } catch (e) { return e instanceof MeshError ? e.code : `other: ${String(e)}`; } return 'no error'; };
+    const empty = new ArrayBuffer(84); // a header that announces no triangle, and none follows
+    const stump = new ArrayBuffer(84 + 30); // cut inside the first triangle
+    new DataView(stump).setUint32(80, 12, true);
+    for (const file of [empty, stump, text('solid empty\nendsolid empty\n')]) {
+      expect(code(() => parseModel(file, 'stl'))).toBe('stl_empty');
+      const chunks: number[] = [];
+      expect(code(() => parseStlProgressive(file, (chunk) => chunks.push(chunk.triangles)))).toBe('stl_empty');
+      expect(chunks).toEqual([]);
+    }
+    expect(code(() => parseModel(text('not an stl file\n'), 'stl'))).toBe('stl_not_stl');
+    const noise = new Uint8Array(5000).map((_, i) => (i * 197 + 91) % 256);
+    expect(code(() => parseModel(noise.buffer as ArrayBuffer, 'stl'))).toBe('stl_not_stl');
+  });
+
+  // a name padded with zeros, or an escape in it, is no reason to read the facets as floats
+  it('reads a text file as text although its first line holds a control character', async () => {
+    const { parseStlProgressive } = await import('@/lib/mesh/stl');
+    for (const name of ['part\0\0\0\0', 'part \x1b[0m', '\x01']) {
+      const file = new TextEncoder().encode(`solid ${name}\n${facet}${facet}endsolid\n`).buffer as ArrayBuffer;
+      const mesh = parseModel(file, 'stl');
+      expect(mesh.triangles).toBe(2);
+      expect(Array.from(mesh.positions.slice(0, 9))).toEqual([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+      expect(parseStlProgressive(file, () => {})).toBe(2);
+    }
   });
 });
 
@@ -357,6 +418,22 @@ describe('mesh worker protocol', () => {
     expect(sent).toEqual([{ type: 'error', error: expect.stringMatching(/no faces/) }]);
     expect(() => collect(sent)).toThrow(/no faces/);
     expect(run(new ArrayBuffer(8), 'xyz')[0]).toMatchObject({ type: 'error' });
+  });
+  // what the viewer needs to say "cut short" and to put a refusal into the user's language
+  it('a file cut short says how much is missing, and a refusal carries its code', () => {
+    const exact = generateStl(100, 3);
+    const cut = run(exact.slice(0, exact.byteLength - 50 * 7 - 20), 'stl');
+    expect(cut.at(-1)).toMatchObject({ type: 'done', missing: 8 });
+    expect(collect(cut)!.missing).toBe(8);
+    const whole = run(exact, 'stl');
+    expect(whole.at(-1)).not.toHaveProperty('missing');
+    expect(collect(whole)!.missing).toBeUndefined();
+    const empty = run(new ArrayBuffer(84), 'stl');
+    expect(empty).toEqual([{ type: 'error', error: expect.any(String), code: 'stl_empty' }]);
+    let thrown: unknown;
+    try { collect(empty); } catch (e) { thrown = e; }
+    expect(thrown).toBeInstanceOf(MeshError);
+    expect((thrown as MeshError).code).toBe('stl_empty');
   });
   it('a collector is good for one file after another', () => {
     const feed = collectMesh();

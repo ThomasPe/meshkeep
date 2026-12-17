@@ -222,6 +222,13 @@
     "loadingProgress": "{{name}} · {{percent}} %",
     "parsing": "{{name}} · parsing…",
     "workerFallback": "The background parser did not answer; parsing in the foreground instead (slower).",
+    "incomplete_one": "File cut short: {{count}} triangle missing",
+    "incomplete_other": "File cut short: {{count}} triangles missing",
+    "incompleteHint": "The file ends before the last triangle it announces, as after a download that broke off. What is there is shown.",
+    "meshError": {
+      "stl_empty": "This STL file holds no triangles.",
+      "stl_not_stl": "This file is named like an STL model but is not one."
+    },
     "retry": "Retry",
     "autosave": {
       "idle": "Saved automatically",

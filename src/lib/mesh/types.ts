@@ -6,6 +6,21 @@ export interface ParsedMesh {
   triangles: number;
   /** Per-vertex RGB in 0..1 (same length as `positions`); absent when the file carries no colours. */
   colors?: Float32Array;
+  /** Triangles the file announces but does not hold (a binary STL cut short); absent when it is whole. */
+  missing?: number;
+}
+
+/** Why a file is no model, as a code: the window words it in the user's language (rule 5). */
+export type MeshErrorCode = 'stl_empty' | 'stl_not_stl';
+
+/** A file that cannot be read as a model. `message` is English and goes to the log. */
+export class MeshError extends Error {
+  readonly code: MeshErrorCode;
+  constructor(code: MeshErrorCode, message: string) {
+    super(message);
+    this.name = 'MeshError';
+    this.code = code;
+  }
 }
 
 /** Fallback surface colour for triangles without their own colour, as RGB in 0..1. */
