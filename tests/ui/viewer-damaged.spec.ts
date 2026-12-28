@@ -51,3 +51,38 @@ test('an STL without a triangle is an error, not an empty viewer', async ({ page
   await expect(page.getByTestId('viewer-status')).toContainText('enthält keine Dreiecke', { timeout: 30_000 });
   await expect(page.getByTestId('viewer-triangles')).toHaveCount(0);
 });
+
+// a download that reserved its space and never got its bytes
+test('a file of zeros is refused, not shown as triangles nobody can see', async ({ page }) => {
+  await openWith(page, Buffer.alloc(200_003), 'de');
+  await expect(page.getByTestId('viewer-status')).toContainText('ist aber keines', { timeout: 30_000 });
+  await expect(page.getByTestId('viewer-triangles')).toHaveCount(0);
+});
+
+test('a text file that ends early is shown with a note, without a count nobody knows', async ({ page }) => {
+  const facet = (i: number) => `facet normal 0 0 1\nouter loop\nvertex ${i * 10} 0 0\nvertex ${i * 10 + 10} 0 ${i}\nvertex ${i * 10} 10 5\nendloop\nendfacet\n`;
+  const whole = `solid part\n${[0, 1, 2, 3].map(facet).join('')}endsolid part\n`;
+  await openWith(page, Buffer.from(whole.slice(0, whole.lastIndexOf('vertex'))), 'en');
+  await expect(page.getByTestId('viewer-triangles')).toHaveText('3 triangles', { timeout: 30_000 });
+  await expect(page.getByTestId('viewer-incomplete')).toHaveText('File looks cut short');
+});
+
+test('a file without a byte, and one cut before its first triangle, say so', async ({ page }) => {
+  await openWith(page, Buffer.alloc(0), 'de');
+  await expect(page.getByTestId('viewer-status')).toContainText('Diese Datei ist leer', { timeout: 30_000 });
+  const stump = cutStl(12, 0);
+  await page.unroute(`**${SAMPLE}`);
+  await page.route(`**${SAMPLE}`, (route) => route.fulfill({ status: 200, contentType: 'model/stl', body: stump }));
+  await page.getByTestId('viewer-retry').click();
+  await expect(page.getByTestId('viewer-status')).toContainText('endet vor dem ersten Dreieck', { timeout: 30_000 });
+});
+
+// what no parser and no backend code explains is framed in the user's language, as everywhere
+test('a failure without a code is framed in the language of the window', async ({ page }) => {
+  await page.addInitScript(() => { localStorage.setItem('mm.lang', 'de'); localStorage.setItem('mm.theme', 'light'); });
+  await page.route(`**${SAMPLE}`, (route) => route.abort());
+  await page.goto(`/?sample=${encodeURIComponent(SAMPLE)}#/library`);
+  await expect(page.getByTestId('library')).toBeVisible();
+  await page.getByTestId('project-card').filter({ hasText: 'Robotic Arm v4' }).dblclick();
+  await expect(page.getByTestId('viewer-status')).toContainText('Etwas ist schiefgelaufen', { timeout: 30_000 });
+});

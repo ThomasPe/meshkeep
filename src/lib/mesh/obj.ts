@@ -1,6 +1,6 @@
 // Minimal Wavefront OBJ parser: vertices, optional vertex normals, faces (triangles and
 // polygons, fan-triangulated). Materials, textures and groups are ignored on purpose.
-import { computeFlatNormals, type ParsedMesh } from './types';
+import { computeFlatNormals, MeshError, type ParsedMesh } from './types';
 
 export function parseObj(buffer: ArrayBuffer): ParsedMesh {
   const text = new TextDecoder().decode(buffer);
@@ -58,6 +58,6 @@ export function parseObj(buffer: ArrayBuffer): ParsedMesh {
       }
     }
   }
-  if (tri === 0) throw new Error('OBJ contains no faces');
+  if (tri === 0) throw new MeshError('obj_empty', 'OBJ contains no faces');
   return { positions, normals: normals ?? computeFlatNormals(positions), triangles: tri };
 }

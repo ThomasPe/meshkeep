@@ -9,7 +9,8 @@ import { diag } from '@/lib/diag';
 import { FileThumb } from '@/features/project/FileThumb';
 import { useChooseThumbnail } from '@/features/project/useChooseThumbnail';
 import { isAppError, type FileEntry, type Project } from '@/lib/types';
-import { parseModel, PREVIEWABLE } from '@/lib/mesh';
+import { PREVIEWABLE } from '@/lib/mesh';
+import { streamModel } from '@/lib/mesh/stream';
 import { MeshError, srgbToLinear } from '@/lib/mesh/types';
 import type { FileThumbListing } from '@/lib/thumbs/useFileThumb';
 import { cn } from '@/lib/utils';
@@ -29,7 +30,7 @@ interface Props {
 /** Three.js viewport for one model file, with the project's models as a strip of previews
  * under it. Loads bytes through the backend, parses in a worker, renders on demand. */
 export function Viewer({ project, files, offline, selected, onSelect, listing }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const projectId = project.id;
   const choose = useChooseThumbnail(project);
   const models = files.filter((f) => f.kind === 'model');
@@ -72,7 +73,7 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
     const next = models[Math.max(0, Math.min(models.length - 1, to))];
     if (next && next.rel_path !== current) { focusChosen.current = true; onSelect(next.rel_path); }
   };
-  const [status, setStatus] = useState<{ kind: 'idle' | 'loading' | 'ready' | 'error' | 'unsupported'; text?: string; triangles?: number; missing?: number; percent?: number; detail?: string }>({ kind: 'idle' });
+  const [status, setStatus] = useState<{ kind: 'idle' | 'loading' | 'ready' | 'error' | 'unsupported'; text?: string; triangles?: number; missing?: number; truncated?: boolean; percent?: number; detail?: string }>({ kind: 'idle' });
   const [attempt, setAttempt] = useState(0);
   const [slow, setSlow] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -234,6 +235,7 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
       // A watchdog catches a worker that never answers (blocked script, crashed thread) and
       // parses on the main thread instead, so the viewer never stays on "reading" forever.
       let missing = 0;
+      let truncated = false;
       await new Promise<void>((res, rej) => {
         let geom: THREE.BufferGeometry | null = null;
         let pos: THREE.BufferAttribute | null = null;
@@ -299,7 +301,9 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
             s.frame();
             log('info', `done, ${m.triangles} triangles, parse ${Math.round(m.parseMs)} ms`);
             missing = m.missing ?? 0;
+            truncated = !!m.truncated;
             if (missing > 0) log('warn', `the file is cut short: ${missing} of ${m.triangles + missing} triangles are missing`);
+            else if (truncated) log('warn', 'the file ends early; how much is missing cannot be told');
             res();
           } else if (m.type === 'error') {
             settled = true;
@@ -313,12 +317,9 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
           worker?.terminate(); worker = null;
           log('warn', `mesh worker unavailable (${reason}); parsing on the main thread`);
           setStatus((st) => ({ ...st, detail: t('project.workerFallback') }));
-          try {
-            const m = parseModel(buf, ext);
-            handle({ type: 'begin', triangles: m.triangles });
-            handle({ type: 'chunk', offset: 0, triangles: m.triangles, positions: m.positions, normals: m.normals });
-            handle({ type: 'done', triangles: m.triangles, parseMs: 0, missing: m.missing });
-          } catch (err) { handle({ type: 'error', error: err instanceof Error ? err.message : String(err), code: err instanceof MeshError ? err.code : undefined }); }
+          // what the worker would have said, said here: colours, a file cut short and the
+          // code of a refusal arrive the same way on both paths
+          streamModel(buf, ext, handle);
         };
         // 4 s for the worker script to boot, then 30 s between messages while it parses
         const arm = () => { if (watchdog) clearTimeout(watchdog); watchdog = setTimeout(() => { if (!settled) mainThread(booted ? 'no answer within 30 s' : 'worker did not boot within 4 s'); }, booted ? 30_000 : 4_000); };
@@ -333,12 +334,15 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
       });
       if (cancelled) return;
       clearTimeout(slowTimer); setSlow(false);
-      setStatus({ kind: 'ready', triangles: s.mesh ? (s.mesh.geometry.drawRange.count / 3) : 0, missing });
+      setStatus({ kind: 'ready', triangles: s.mesh ? (s.mesh.geometry.drawRange.count / 3) : 0, missing, truncated });
     })().catch((e) => {
       const msg = isAppError(e) ? e.message : e instanceof Error ? e.message : String(e);
       log('error', `failed: ${msg}`);
-      // a file that is no model is said in the user's language; the English reason is in the log
-      const text = e instanceof MeshError ? t(`project.meshError.${e.code}`) : msg;
+      // a file that is no model is said in the user's language, and so is what the backend
+      // has a code for; anything else is framed, as everywhere. The English reason is in the log.
+      const text = e instanceof MeshError ? t(`project.meshError.${e.code}`)
+        : isAppError(e) && i18n.exists(`errors.${e.code}`) ? t(`errors.${e.code}`, { message: msg })
+        : t('errors.generic', { message: msg });
       if (!cancelled) { clearTimeout(slowTimer); setSlow(false); clear(); setStatus({ kind: 'error', text }); }
     });
     return () => { cancelled = true; clearTimeout(slowTimer); worker?.terminate(); };
@@ -371,7 +375,7 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
       <div className="absolute left-3 right-3 bottom-3 flex items-center gap-3 text-xs font-semibold text-muted-foreground">
         {currentFile && <span className="max-w-[min(260px,60%)] truncate rounded-full bg-card px-3 py-1 shadow-card" title={currentFile.rel_path} data-testid="viewer-file">{currentFile.name}</span>}
         {status.kind === 'ready' && <span data-testid="viewer-triangles">{t('project.triangles', { count: status.triangles ?? 0 })}</span>}
-        {status.kind === 'ready' && !!status.missing && <span className="truncate text-warning" title={t('project.incompleteHint')} data-testid="viewer-incomplete">{t('project.incomplete', { count: status.missing })}</span>}
+        {status.kind === 'ready' && (!!status.missing || status.truncated) && <span className="truncate text-warning" title={t(status.missing ? 'project.incompleteHint' : 'project.truncatedHint')} data-testid="viewer-incomplete">{status.missing ? t('project.incomplete', { count: status.missing }) : t('project.truncated')}</span>}
         <span className="ml-auto hidden sm:inline">{t('project.viewerHint')}</span>
         <Button size="icon-sm" variant="outline" onClick={() => void captureAsThumbnail()} disabled={status.kind !== 'ready' || offline || capturing} title={t('project.setViewThumbnail')} aria-label={t('project.setViewThumbnail')} data-testid="viewer-set-thumbnail"><Camera /></Button>
         <Button size="icon-sm" variant="outline" onClick={reset} title={t('project.resetView')} aria-label={t('project.resetView')}><RotateCcw /></Button>

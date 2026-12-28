@@ -8,10 +8,18 @@ export interface ParsedMesh {
   colors?: Float32Array;
   /** Triangles the file announces but does not hold (a binary STL cut short); absent when it is whole. */
   missing?: number;
+  /** The file ends early and nothing says by how much: a text STL without its end, a header count nobody can believe. */
+  truncated?: true;
 }
 
 /** Why a file is no model, as a code: the window words it in the user's language (rule 5). */
-export type MeshErrorCode = 'stl_empty' | 'stl_not_stl';
+export type MeshErrorCode =
+  | 'file_empty'
+  | 'stl_empty' | 'stl_cut_short' | 'stl_not_stl'
+  | 'obj_empty'
+  | 'threemf_empty'
+  | 'too_large'
+  | 'unsupported';
 
 /** A file that cannot be read as a model. `message` is English and goes to the log. */
 export class MeshError extends Error {

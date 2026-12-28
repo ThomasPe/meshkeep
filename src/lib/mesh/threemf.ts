@@ -8,7 +8,7 @@
 // doubling, and the output is sized by counting first; plain `number[]` lists cost about
 // 1 GB for 2 million triangles and took the whole webview down with them.
 import { unzipSync } from 'fflate';
-import { computeFlatNormals, DEFAULT_COLOR, hexToRgb, type ParsedMesh } from './types';
+import { computeFlatNormals, DEFAULT_COLOR, hexToRgb, MeshError, type ParsedMesh } from './types';
 
 type Mat = number[]; // 12 numbers, 3MF column-major "m00 m01 m02 m10 m11 m12 m20 m21 m22 m30 m31 m32"
 const IDENTITY: Mat = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
@@ -90,7 +90,7 @@ function findModelPath(files: Record<string, Uint8Array>, models: ReadonlyMap<st
   if (models.has('3D/3dmodel.model')) return '3D/3dmodel.model';
   const any = models.keys().next().value;
   if (any) return any;
-  throw new Error('3MF has no 3D model part');
+  throw new MeshError('threemf_empty', '3MF has no 3D model part');
 }
 
 /**
@@ -289,7 +289,7 @@ export function parse3mf(buffer: ArrayBuffer, maxPartBytes = MAX_MODEL_PART_BYTE
   // Inflates one part to text; its bytes are garbage again before the XML is scanned.
   const readText = (name: string): string => {
     const size = models.get(name)!;
-    if (size > maxPartBytes) throw new Error(`3MF model part is too large to preview (${Math.round(size / (1024 * 1024))} MB of XML)`);
+    if (size > maxPartBytes) throw new MeshError('too_large', `3MF model part is too large to preview (${Math.round(size / (1024 * 1024))} MB of XML)`);
     return new TextDecoder().decode(unzipSync(zip, { filter: (f) => f.name === name })[name]);
   };
   // Parsed parts by their name in the package, so a part referenced under two spellings
@@ -319,7 +319,7 @@ export function parse3mf(buffer: ArrayBuffer, maxPartBytes = MAX_MODEL_PART_BYTE
   };
   let total = 0;
   for (const it of items) total += count(it.id, 0);
-  if (total === 0) throw new Error('3MF contains no mesh geometry');
+  if (total === 0) throw new MeshError('threemf_empty', '3MF contains no mesh geometry');
   const positions = new Float32Array(total * 9);
   let cols: Float32Array | null = null; // allocated when the first coloured triangle shows up
   let k = 0;

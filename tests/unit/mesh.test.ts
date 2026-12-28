@@ -196,17 +196,100 @@ describe('STL format detection (#142)', () => {
     const text = (value: string) => new TextEncoder().encode(value).buffer as ArrayBuffer;
     const code = (run: () => unknown) => { try { run(); } catch (e) { return e instanceof MeshError ? e.code : `other: ${String(e)}`; } return 'no error'; };
     const empty = new ArrayBuffer(84); // a header that announces no triangle, and none follows
-    const stump = new ArrayBuffer(84 + 30); // cut inside the first triangle
+    const strayed = new ArrayBuffer(84 + 30); // the same, with a few bytes behind it
+    const stump = new ArrayBuffer(84 + 30); // announces twelve and is cut inside the first
     new DataView(stump).setUint32(80, 12, true);
-    for (const file of [empty, stump, text('solid empty\nendsolid empty\n')]) {
-      expect(code(() => parseModel(file, 'stl'))).toBe('stl_empty');
+    const refused = (file: ArrayBuffer, why: string) => {
+      expect(code(() => parseModel(file, 'stl'))).toBe(why);
       const chunks: number[] = [];
-      expect(code(() => parseStlProgressive(file, (chunk) => chunks.push(chunk.triangles)))).toBe('stl_empty');
+      expect(code(() => parseStlProgressive(file, (chunk) => chunks.push(chunk.triangles)))).toBe(why);
+      expect(chunks).toEqual([]);
+    };
+    for (const file of [empty, strayed, text('solid empty\nendsolid empty\n')]) refused(file, 'stl_empty');
+    // a download that broke off before the first triangle is cut short, not empty and not "no STL"
+    for (const file of [stump, new Uint8Array([1, 2, 3]).buffer as ArrayBuffer, text('solid part\nfacet normal 0 0 1\nouter loop\nvertex 0 0')]) refused(file, 'stl_cut_short');
+    refused(new ArrayBuffer(0), 'file_empty');
+    refused(text('not an stl file\n'), 'stl_not_stl');
+    const noise = new Uint8Array(5000).map((_, i) => (i * 197 + 91) % 256);
+    refused(noise.buffer as ArrayBuffer, 'stl_not_stl');
+  });
+
+  // a download that reserved its space and never got its bytes: every record reads as a
+  // triangle at the origin, and the count in front of them is zero as well
+  it('refuses a file of zeros instead of counting its records as triangles', async () => {
+    const { parseStlProgressive } = await import('@/lib/mesh/stl');
+    const code = (run: () => unknown) => { try { run(); } catch (e) { return e instanceof MeshError ? e.code : `other: ${String(e)}`; } return 'no error'; };
+    const announced = new ArrayBuffer(1_000_003);
+    new DataView(announced).setUint32(80, 30_000, true); // a header arrived, the triangles did not
+    const points = generateStl(100, 3).slice(0, 84 + 50 * 20 + 7); // every triangle one point, three times
+    const view = new DataView(points);
+    for (let i = 0; i < 20; i++) for (let f = 0; f < 9; f++) view.setFloat32(84 + i * 50 + 12 + f * 4, [3, 4, 5][f % 3]!, true);
+    for (const file of [new ArrayBuffer(1_000_003), new ArrayBuffer(84 + 428), announced, points]) {
+      expect(code(() => parseModel(file, 'stl'))).toBe('stl_not_stl');
+      const chunks: number[] = [];
+      expect(code(() => parseStlProgressive(file, (chunk) => chunks.push(chunk.triangles)))).toBe('stl_not_stl');
       expect(chunks).toEqual([]);
     }
-    expect(code(() => parseModel(text('not an stl file\n'), 'stl'))).toBe('stl_not_stl');
-    const noise = new Uint8Array(5000).map((_, i) => (i * 197 + 91) % 256);
-    expect(code(() => parseModel(noise.buffer as ArrayBuffer, 'stl'))).toBe('stl_not_stl');
+  });
+
+  it('reads keywords in capitals, with or without a control character in the name', () => {
+    const shouted = facet.toUpperCase();
+    for (const name of ['PART', 'PART\0\0']) {
+      const mesh = parseModel(new TextEncoder().encode(`SOLID ${name}\n${shouted}${shouted}ENDSOLID ${name}\n`).buffer as ArrayBuffer, 'stl');
+      expect(mesh.triangles).toBe(2);
+      expect(Array.from(mesh.positions.slice(0, 9))).toEqual([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+      expect(mesh.truncated).toBeUndefined();
+    }
+  });
+
+  it('reads a text file whose name is padded past the head that is looked at first', () => {
+    const file = new TextEncoder().encode(`solid part${'\0'.repeat(600)}\n${facet}${facet}endsolid\n`).buffer as ArrayBuffer;
+    expect(parseModel(file, 'stl').triangles).toBe(2);
+  });
+
+  it('says that a text file ends early, and nothing about one that is whole', async () => {
+    const { parseStlProgressive } = await import('@/lib/mesh/stl');
+    const text = (value: string) => new TextEncoder().encode(value).buffer as ArrayBuffer;
+    const whole = `solid part\n${facet}${facet}${facet}endsolid part\n`;
+    const early = (value: string) => {
+      const mesh = parseModel(text(value), 'stl');
+      let told: boolean | null = null;
+      parseStlProgressive(text(value), (_chunk, _total, missing, truncated) => { expect(missing).toBe(0); told = truncated; });
+      expect(told).toBe(!!mesh.truncated);
+      return { triangles: mesh.triangles, truncated: !!mesh.truncated };
+    };
+    expect(early(whole)).toEqual({ triangles: 3, truncated: false });
+    // cut inside the third facet, inside the last number of it, behind it, and inside "endsolid"
+    expect(early(whole.slice(0, whole.indexOf('vertex', 2 * facet.length + 20)))).toEqual({ triangles: 2, truncated: true });
+    expect(early(whole.slice(0, whole.lastIndexOf('endloop') - 1))).toEqual({ triangles: 3, truncated: true });
+    expect(early(whole.slice(0, whole.lastIndexOf('endfacet') + 3))).toEqual({ triangles: 3, truncated: true });
+    expect(early(whole.slice(0, whole.lastIndexOf('endsolid')))).toEqual({ triangles: 3, truncated: true });
+    expect(early(whole.slice(0, whole.lastIndexOf('endsolid') + 5))).toEqual({ triangles: 3, truncated: true });
+    // a file without a "solid" line owes no "endsolid": only a facet begun and not finished tells
+    expect(early(`${facet}${facet}`)).toEqual({ triangles: 2, truncated: false });
+    expect(early(`${facet}${facet}facet normal 0 0 1\nouter loop\nvertex 0 0 0\n`)).toEqual({ triangles: 2, truncated: true });
+    // several solids in one file
+    expect(early(`solid a\n${facet}endsolid a\nsolid b\n${facet}endsolid b\n`)).toEqual({ triangles: 2, truncated: false });
+  });
+
+  it('does not count what is missing by a header nobody can believe', async () => {
+    const { parseStlProgressive } = await import('@/lib/mesh/stl');
+    const exact = generateStl(100, 3);
+    const all = parseModel(exact, 'stl').triangles;
+    const unset = exact.slice(0);
+    new DataView(unset).setUint32(80, 0xffffffff, true); // a field that was never set
+    const mesh = parseModel(unset, 'stl');
+    expect(mesh.triangles).toBe(all);
+    expect(mesh.missing).toBeUndefined();
+    expect(mesh.truncated).toBe(true);
+    const told: Array<[number, boolean]> = [];
+    parseStlProgressive(unset, (_chunk, _total, missing, truncated) => told.push([missing, truncated]), 50);
+    expect(new Set(told.map(String))).toEqual(new Set(['0,true']));
+    // a count the data falls short of by an amount a file can have is believed
+    const short = exact.slice(0);
+    new DataView(short).setUint32(80, all + 5_000_000, true);
+    expect(parseModel(short, 'stl')).toMatchObject({ triangles: all, missing: 5_000_000 });
+    expect(parseModel(short, 'stl').truncated).toBeUndefined();
   });
 
   // a name padded with zeros, or an escape in it, is no reason to read the facets as floats
@@ -415,7 +498,7 @@ describe('mesh worker protocol', () => {
   });
   it('a file that does not parse is one error message, which the collector throws', () => {
     const sent = run(new TextEncoder().encode('v 0 0 0\n').buffer as ArrayBuffer, 'obj');
-    expect(sent).toEqual([{ type: 'error', error: expect.stringMatching(/no faces/) }]);
+    expect(sent).toEqual([{ type: 'error', error: expect.stringMatching(/no faces/), code: 'obj_empty' }]);
     expect(() => collect(sent)).toThrow(/no faces/);
     expect(run(new ArrayBuffer(8), 'xyz')[0]).toMatchObject({ type: 'error' });
   });
@@ -434,6 +517,31 @@ describe('mesh worker protocol', () => {
     try { collect(empty); } catch (e) { thrown = e; }
     expect(thrown).toBeInstanceOf(MeshError);
     expect((thrown as MeshError).code).toBe('stl_empty');
+    // a text that ends early has no count to give, only the word
+    const facet = 'facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\n';
+    const early = run(new TextEncoder().encode(`solid part\n${facet}${facet}`).buffer as ArrayBuffer, 'stl');
+    expect(early.at(-1)).toMatchObject({ type: 'done', truncated: true });
+    expect(early.at(-1)).not.toHaveProperty('missing');
+    expect(collect(early)!.truncated).toBe(true);
+    expect(whole.at(-1)).not.toHaveProperty('truncated');
+  });
+  // every refusal of a parser has a code: the window has words for a code, not for a message
+  it('every parser names why it refuses a file', () => {
+    const code = (buffer: ArrayBuffer, ext: string) => {
+      const sent = run(buffer, ext);
+      expect(sent.map((m) => m.type)).toEqual(['error']);
+      try { parseModel(buffer, ext); } catch (e) { expect(e).toBeInstanceOf(MeshError); expect((e as MeshError).code).toBe((sent[0] as { code?: string }).code); }
+      return (sent[0] as { code?: string }).code;
+    };
+    const text = (value: string) => new TextEncoder().encode(value).buffer as ArrayBuffer;
+    expect(code(text('v 0 0 0\n'), 'obj')).toBe('obj_empty');
+    expect(code(generate3mf({ '3D/3dmodel.model': strToU8('<model></model>') }), '3mf')).toBe('threemf_empty');
+    expect(code(new ArrayBuffer(8), 'step')).toBe('unsupported');
+    for (const ext of ['stl', 'obj', '3mf']) expect(code(new ArrayBuffer(0), ext)).toBe('file_empty');
+    let large: unknown;
+    try { parse3mf(generate3mf(), 64); } catch (e) { large = e; }
+    expect(large).toBeInstanceOf(MeshError);
+    expect((large as MeshError).code).toBe('too_large');
   });
   it('a collector is good for one file after another', () => {
     const feed = collectMesh();

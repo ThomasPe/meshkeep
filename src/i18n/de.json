@@ -225,9 +225,17 @@
     "incomplete_one": "Datei abgeschnitten: {{count}} Dreieck fehlt",
     "incomplete_other": "Datei abgeschnitten: {{count}} Dreiecke fehlen",
     "incompleteHint": "Die Datei endet vor dem letzten Dreieck, das sie ankündigt, etwa nach einem abgebrochenen Download. Angezeigt wird, was vorhanden ist.",
+    "truncated": "Datei wirkt abgeschnitten",
+    "truncatedHint": "Die Datei endet früher, als sie ankündigt; wie viel fehlt, lässt sich nicht sagen. Angezeigt wird, was vorhanden ist.",
     "meshError": {
+      "file_empty": "Diese Datei ist leer.",
       "stl_empty": "Diese STL-Datei enthält keine Dreiecke.",
-      "stl_not_stl": "Diese Datei heißt wie ein STL-Modell, ist aber keines."
+      "stl_cut_short": "Diese STL-Datei ist abgeschnitten: Sie endet vor dem ersten Dreieck.",
+      "stl_not_stl": "Diese Datei heißt wie ein STL-Modell, ist aber keines.",
+      "obj_empty": "Diese OBJ-Datei enthält keine Flächen.",
+      "threemf_empty": "Diese 3MF-Datei enthält kein Modell.",
+      "too_large": "Dieses Modell ist für die Vorschau zu groß.",
+      "unsupported": "Für dieses Dateiformat gibt es keine Vorschau."
     },
     "retry": "Erneut versuchen",
     "autosave": {

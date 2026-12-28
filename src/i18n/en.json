@@ -225,9 +225,17 @@
     "incomplete_one": "File cut short: {{count}} triangle missing",
     "incomplete_other": "File cut short: {{count}} triangles missing",
     "incompleteHint": "The file ends before the last triangle it announces, as after a download that broke off. What is there is shown.",
+    "truncated": "File looks cut short",
+    "truncatedHint": "The file ends earlier than it announces; how much is missing cannot be told. What is there is shown.",
     "meshError": {
+      "file_empty": "This file is empty.",
       "stl_empty": "This STL file holds no triangles.",
-      "stl_not_stl": "This file is named like an STL model but is not one."
+      "stl_cut_short": "This STL file is cut short: it ends before its first triangle.",
+      "stl_not_stl": "This file is named like an STL model but is not one.",
+      "obj_empty": "This OBJ file holds no faces.",
+      "threemf_empty": "This 3MF file holds no model.",
+      "too_large": "This model is too large to preview.",
+      "unsupported": "There is no preview for this file format."
     },
     "retry": "Retry",
     "autosave": {
