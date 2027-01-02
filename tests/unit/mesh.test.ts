@@ -668,6 +668,22 @@ describe('a mesh worker that does not answer', () => {
     crashed.worker.onerror?.({ message: 'out of memory' } as ErrorEvent);
     await failed;
   });
+  // After a sleep every timer is overdue at once: the first one that fires must not end it.
+  it('gets to say a word after the computer slept', async () => {
+    vi.useFakeTimers();
+    const file = generateObj(200, 1);
+    const { worker, spawn, say } = fake();
+    const mesh = parseViaWorker(spawn, file, 'obj');
+    say({ type: 'ready' });
+    await vi.advanceTimersToNextTimerAsync();
+    expect(worker.terminated).toBe(false);
+    say({ type: 'alive' });
+    await vi.advanceTimersToNextTimerAsync();
+    expect(worker.terminated).toBe(false);
+    streamModel(file.slice(0), 'obj', (m) => say(m));
+    expect((await mesh).triangles).toBeGreaterThan(0);
+    expect(vi.getTimerCount(), 'no timer is left behind').toBe(0);
+  });
   it('is waited for as long as it says that it is alive', async () => {
     vi.useFakeTimers();
     const file = generateObj(200, 1);

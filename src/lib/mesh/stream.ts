@@ -10,9 +10,9 @@ import { MeshError, type MeshErrorCode, type ParsedMesh } from '@/lib/mesh/types
 /**
  * `ready` once when the worker script runs, then per file
  * `begin` -> `chunk`* -> `done`, or `error`, with an `alive` now and then in between while a
- * parser is at work and has nothing to hand over yet. `missing` counts the triangles a file cut short
- * announces but does not hold, `truncated` says it ends early by an amount nobody can tell;
- * `code` names an error the window has words for.
+ * parser is at work and has nothing to hand over yet. `missing` counts the triangles a file
+ * cut short announces but does not hold, `truncated` says it ends early by an amount nobody
+ * can tell; `code` names an error the window has words for.
  */
 export type MeshWorkerMessage =
   | { type: 'ready' }
@@ -70,41 +70,59 @@ export const ALIVE_MS = 1_000;
 export const workerLost = (why: string) => new MeshError('worker_lost', `the mesh worker stopped while it read the file: ${why}`);
 
 /**
+ * Waits for a worker that was just given a file, and calls `lost` when it says nothing for
+ * too long. Call `heard` for every message and `stop` at the end.
+ *
+ * The time is waited for in two halves. A computer that wakes from sleep finds every timer
+ * overdue, and would give up on a healthy worker before that one could say a word; the
+ * second half is time it has been awake for.
+ */
+export function watchWorker(lost: (why: string) => void): { heard: () => void; stop: () => void; readonly booted: boolean } {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let booted = false;
+  const stop = () => clearTimeout(timer);
+  const arm = () => {
+    const wait = booted ? WORKER_SILENCE_MS : WORKER_BOOT_MS;
+    stop();
+    timer = setTimeout(() => { timer = setTimeout(() => lost(`no answer within ${wait / 1000} s`), wait / 2); }, wait / 2);
+  };
+  arm();
+  return { heard: () => { booted = true; arm(); }, stop, get booted() { return booted; } };
+}
+
+/**
  * The whole mesh of one file, parsed in a mesh worker (`spawn` makes it). Where no worker
  * starts, the file is parsed here instead; one that started and then fails or stops answering
- * is an error, as in the viewer: the promise always settles. Thumbnails are rendered one at a time, so one
- * that waited forever held up every picture after it until the app was restarted.
+ * is an error, as in the viewer: the promise always settles. Thumbnails are rendered one at a
+ * time, so one that waited forever held up every picture after it until the app was restarted.
  *
  * The buffer is copied to the worker, not handed over: the fallback may still need it.
  */
 export function parseViaWorker(spawn: () => Worker, buffer: ArrayBuffer, ext: string): Promise<ParsedMesh> {
   return new Promise((res, rej) => {
     let worker: Worker | null = null;
-    let watchdog: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
-    let booted = false;
-    const end = () => { settled = true; clearTimeout(watchdog); worker?.terminate(); worker = null; };
+    const end = () => { settled = true; watch.stop(); worker?.terminate(); worker = null; };
     const fail = (err: unknown) => { end(); rej(err instanceof Error ? err : new Error(String(err))); };
     const here = () => {
       if (settled) return;
       end();
       try { res(parseModel(buffer, ext)); } catch (err) { rej(err instanceof Error ? err : new Error(String(err))); }
     };
-    const gone = (why: string) => { if (settled) return; if (booted) fail(workerLost(why)); else here(); };
-    const arm = () => { clearTimeout(watchdog); watchdog = setTimeout(() => gone('no answer'), booted ? WORKER_SILENCE_MS : WORKER_BOOT_MS); };
+    const gone = (why: string) => { if (settled) return; if (watch.booted) fail(workerLost(why)); else here(); };
+    const watch = watchWorker(gone);
     const collect = collectMesh();
     try { worker = spawn(); } catch { here(); return; }
     worker.onmessage = (e: MessageEvent<MeshWorkerMessage>) => {
       if (settled) return;
-      booted = true;
+      watch.heard();
       try {
         const mesh = collect(e.data);
-        if (mesh) { end(); res(mesh); } else arm();
+        if (mesh) { end(); res(mesh); }
       } catch (err) { fail(err); }
     };
     worker.onerror = (e) => gone(e.message || 'worker error');
     worker.postMessage({ buffer, ext });
-    arm();
   });
 }
 

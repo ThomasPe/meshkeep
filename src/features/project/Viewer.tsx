@@ -10,7 +10,7 @@ import { FileThumb } from '@/features/project/FileThumb';
 import { useChooseThumbnail } from '@/features/project/useChooseThumbnail';
 import { isAppError, type FileEntry, type Project } from '@/lib/types';
 import { PREVIEWABLE } from '@/lib/mesh';
-import { streamModel, WORKER_BOOT_MS, WORKER_SILENCE_MS, workerLost } from '@/lib/mesh/stream';
+import { streamModel, watchWorker, workerLost } from '@/lib/mesh/stream';
 import { MeshError, srgbToLinear } from '@/lib/mesh/types';
 import type { FileThumbListing } from '@/lib/thumbs/useFileThumb';
 import { cn } from '@/lib/utils';
@@ -244,21 +244,18 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
         let nrm: THREE.BufferAttribute | null = null;
         let col: THREE.BufferAttribute | null = null;
         let total = 0, done = 0, framed = false;
-        let watchdog: ReturnType<typeof setTimeout> | null = null;
         let settled = false;
-        let booted = false;
+        const end = () => { settled = true; watch.stop(); worker?.terminate(); worker = null; };
         const handle = (m: MeshWorkerMessage) => {
           if (cancelled || settled) return;
           try { apply(m); } catch (err) {
-            settled = true;
-            if (watchdog) clearTimeout(watchdog);
-            worker?.terminate(); worker = null;
+            end();
             log('error', `${m.type} failed: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
             rej(err instanceof Error ? err : new Error(String(err)));
           }
         };
         const apply = (m: MeshWorkerMessage) => {
-          if (m.type === 'ready') { booted = true; log('info', 'worker ready'); return; }
+          if (m.type === 'ready') { log('info', 'worker ready'); return; }
           if (m.type === 'alive') return;
           if (m.type === 'begin') {
             log('info', `begin, ${m.triangles} triangles`);
@@ -297,9 +294,7 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
             s.frame();
             if (total > 0) setStatus({ kind: 'loading', text: t('project.loadingProgress', { name: file.name, percent: Math.round((done / total) * 100) }), percent: done / total });
           } else if (m.type === 'done') {
-            settled = true;
-            if (watchdog) clearTimeout(watchdog);
-            worker?.terminate(); worker = null;
+            end();
             if (geom) frameTo(geom);
             s.frame();
             log('info', `done, ${m.triangles} triangles, parse ${Math.round(m.parseMs)} ms`);
@@ -309,9 +304,7 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
             else if (truncated) log('warn', 'the file ends early; how much is missing cannot be told');
             res();
           } else if (m.type === 'error') {
-            settled = true;
-            if (watchdog) clearTimeout(watchdog);
-            worker?.terminate(); worker = null;
+            end();
             log('error', `parse failed: ${m.error}`);
             rej(m.code ? new MeshError(m.code, m.error) : new Error(m.error));
           }
@@ -326,25 +319,18 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
         };
         const gone = (why: string) => {
           if (settled || cancelled) return;
-          if (!booted) { mainThread(why); return; }
-          settled = true;
-          if (watchdog) clearTimeout(watchdog);
-          worker?.terminate(); worker = null;
+          if (!watch.booted) { mainThread(why); return; }
+          end();
           rej(workerLost(why));
         };
-        const arm = () => {
-          if (watchdog) clearTimeout(watchdog);
-          const wait = booted ? WORKER_SILENCE_MS : WORKER_BOOT_MS;
-          watchdog = setTimeout(() => gone(`no answer within ${wait / 1000} s`), wait);
-        };
+        const watch = watchWorker(gone);
         let w: Worker;
         try { w = new MeshWorker(); } catch (err) { mainThread(err instanceof Error ? err.message : String(err)); return; }
         worker = w;
-        w.onmessage = (e: MessageEvent<MeshWorkerMessage>) => { handle(e.data); arm(); };
+        w.onmessage = (e: MessageEvent<MeshWorkerMessage>) => { if (settled || cancelled) return; watch.heard(); handle(e.data); };
         w.onerror = (e) => { log('error', `worker error: ${e.message}`); gone(e.message || 'worker error'); };
         // the buffer is copied, not transferred: the main-thread fallback may still need it
         w.postMessage({ buffer: buf, ext });
-        arm();
       });
       if (cancelled) return;
       clearTimeout(slowTimer); setSlow(false);
