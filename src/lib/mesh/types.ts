@@ -6,6 +6,39 @@ export interface ParsedMesh {
   triangles: number;
   /** Per-vertex RGB in 0..1 (same length as `positions`); absent when the file carries no colours. */
   colors?: Float32Array;
+  /** Triangles the file announces but does not hold (a binary STL cut short); absent when it is whole. */
+  missing?: number;
+  /** The file ends early and nothing says by how much: a text STL without its end, a header count nobody can believe. */
+  truncated?: true;
+}
+
+/**
+ * Called by a parser while it works, every `ALIVE_EVERY` vertices or triangles. A parse is one
+ * long synchronous call: without this, whoever waits for a worker cannot tell a large file
+ * from a worker that died.
+ */
+export type Alive = () => void;
+export const ALIVE_EVERY = 4096;
+
+/** Why a file is no model, as a code: the window words it in the user's language (rule 5). */
+export type MeshErrorCode =
+  | 'file_empty'
+  | 'stl_empty' | 'stl_cut_short' | 'stl_not_stl'
+  | 'obj_empty'
+  | 'threemf_empty' | 'threemf_damaged'
+  | 'too_large'
+  | 'unsupported'
+  /** Not the file's fault for certain: the worker that parsed it stopped answering. */
+  | 'worker_lost';
+
+/** A file that cannot be read as a model. `message` is English and goes to the log. */
+export class MeshError extends Error {
+  readonly code: MeshErrorCode;
+  constructor(code: MeshErrorCode, message: string) {
+    super(message);
+    this.name = 'MeshError';
+    this.code = code;
+  }
 }
 
 /** Fallback surface colour for triangles without their own colour, as RGB in 0..1. */
