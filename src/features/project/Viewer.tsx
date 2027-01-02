@@ -10,7 +10,7 @@ import { FileThumb } from '@/features/project/FileThumb';
 import { useChooseThumbnail } from '@/features/project/useChooseThumbnail';
 import { isAppError, type FileEntry, type Project } from '@/lib/types';
 import { PREVIEWABLE } from '@/lib/mesh';
-import { streamModel } from '@/lib/mesh/stream';
+import { streamModel, WORKER_BOOT_MS, WORKER_SILENCE_MS, workerLost } from '@/lib/mesh/stream';
 import { MeshError, srgbToLinear } from '@/lib/mesh/types';
 import type { FileThumbListing } from '@/lib/thumbs/useFileThumb';
 import { cn } from '@/lib/utils';
@@ -232,8 +232,10 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
       setStatus({ kind: 'loading', text: t('project.parsing', { name: file.name }) });
       // VIEW-1: the worker streams slices; geometry is pre-sized from 'begin' and the draw
       // range grows per slice, so big files appear progressively instead of after a freeze.
-      // A watchdog catches a worker that never answers (blocked script, crashed thread) and
-      // parses on the main thread instead, so the viewer never stays on "reading" forever.
+      // A watchdog catches a worker that says nothing, so the viewer never stays on "reading"
+      // forever. One that never started (blocked script) leaves the main thread to parse; one
+      // that started and died over the file is an error with a retry. A large file is neither:
+      // the worker says `alive` while it parses.
       let missing = 0;
       let truncated = false;
       await new Promise<void>((res, rej) => {
@@ -257,6 +259,7 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
         };
         const apply = (m: MeshWorkerMessage) => {
           if (m.type === 'ready') { booted = true; log('info', 'worker ready'); return; }
+          if (m.type === 'alive') return;
           if (m.type === 'begin') {
             log('info', `begin, ${m.triangles} triangles`);
             total = m.triangles;
@@ -321,13 +324,24 @@ export function Viewer({ project, files, offline, selected, onSelect, listing }:
           // code of a refusal arrive the same way on both paths
           streamModel(buf, ext, handle);
         };
-        // 4 s for the worker script to boot, then 30 s between messages while it parses
-        const arm = () => { if (watchdog) clearTimeout(watchdog); watchdog = setTimeout(() => { if (!settled) mainThread(booted ? 'no answer within 30 s' : 'worker did not boot within 4 s'); }, booted ? 30_000 : 4_000); };
+        const gone = (why: string) => {
+          if (settled || cancelled) return;
+          if (!booted) { mainThread(why); return; }
+          settled = true;
+          if (watchdog) clearTimeout(watchdog);
+          worker?.terminate(); worker = null;
+          rej(workerLost(why));
+        };
+        const arm = () => {
+          if (watchdog) clearTimeout(watchdog);
+          const wait = booted ? WORKER_SILENCE_MS : WORKER_BOOT_MS;
+          watchdog = setTimeout(() => gone(`no answer within ${wait / 1000} s`), wait);
+        };
         let w: Worker;
         try { w = new MeshWorker(); } catch (err) { mainThread(err instanceof Error ? err.message : String(err)); return; }
         worker = w;
         w.onmessage = (e: MessageEvent<MeshWorkerMessage>) => { handle(e.data); arm(); };
-        w.onerror = (e) => { log('error', `worker error: ${e.message}`); if (!settled) mainThread(e.message || 'worker error'); };
+        w.onerror = (e) => { log('error', `worker error: ${e.message}`); gone(e.message || 'worker error'); };
         // the buffer is copied, not transferred: the main-thread fallback may still need it
         w.postMessage({ buffer: buf, ext });
         arm();

@@ -4,7 +4,7 @@ import { parseModel } from '@/lib/mesh';
 import { generate3mf, generateObj, generateStl } from '@/lib/mesh/generate';
 import { parseObj } from '@/lib/mesh/obj';
 import { parse3mf, parseModelXml } from '@/lib/mesh/threemf';
-import { collectMesh, parseViaWorker, streamModel, WORKER_BOOT_MS, WORKER_SILENCE_MS, type MeshWorkerMessage } from '@/lib/mesh/stream';
+import { ALIVE_MS, collectMesh, parseViaWorker, streamModel, WORKER_BOOT_MS, WORKER_SILENCE_MS, type MeshWorkerMessage } from '@/lib/mesh/stream';
 import { computeFlatNormals, MeshError, type ParsedMesh } from '@/lib/mesh/types';
 
 const bounds = (p: Float32Array) => {
@@ -22,6 +22,22 @@ describe('OBJ', () => {
     expect(Array.from(m.normals.slice(0, 3))).toEqual([0, 0, 1]);
     // the second face has no normal index -> zero normal is kept per-vertex (renderer tolerates it)
     expect(Array.from(m.positions.slice(18, 21))).toEqual([0, 0, 0]);
+  });
+  it('counts a negative index back from the line it stands on, not from the end of the file', () => {
+    const text = [
+      'v 0 0 0', 'v 1 0 0', 'v 0 1 0', 'vn 0 0 1', 'f -3//-1 -2//-1 -1//-1',
+      'v 5 0 0', 'v 6 0 0', 'v 5 1 0', 'vn 1 0 0', 'f -3//-1 -2//-1 -1//-1',
+    ].join('\n');
+    const m = parseObj(new TextEncoder().encode(text).buffer as ArrayBuffer);
+    expect(Array.from(m.positions)).toEqual([0, 0, 0, 1, 0, 0, 0, 1, 0, 5, 0, 0, 6, 0, 0, 5, 1, 0]);
+    expect(Array.from(m.normals.slice(0, 3))).toEqual([0, 0, 1]);
+    expect(Array.from(m.normals.slice(9, 12))).toEqual([1, 0, 0]);
+  });
+  it('takes positive indices that point ahead, and leaves what the file does not hold at zero', () => {
+    const at = (...lines: string[]) => Array.from(parseObj(new TextEncoder().encode(lines.join('\n')).buffer as ArrayBuffer).positions);
+    expect(at('f 1 2 3', 'v 1 0 0', 'v 2 0 0', 'v 3 1 0')).toEqual([1, 0, 0, 2, 0, 0, 3, 1, 0]);
+    // 0 is no index, -9 lies before the first vertex, 7 behind the last
+    expect(at('v 1 1 1', 'v 2 2 2', 'f 0 -9 7')).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0]);
   });
   it('computes flat normals when the file has none', () => {
     const m = parseObj(new TextEncoder().encode('v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n').buffer as ArrayBuffer);
@@ -577,17 +593,57 @@ describe('a mesh worker that does not answer', () => {
     expect(worker.terminated).toBe(true);
     expect((await mesh).triangles).toBe(direct.triangles);
   });
-  it('is given up on when it booted and then went silent', async () => {
+  it('is an error when it booted and then went silent or failed: the file is not parsed on the UI thread', async () => {
     vi.useFakeTimers();
     const file = generateObj(200, 1);
     const { worker, spawn, say } = fake();
-    const mesh = parseViaWorker(spawn, file, 'obj');
+    const lost = expect(parseViaWorker(spawn, file, 'obj')).rejects.toMatchObject({ name: 'MeshError', code: 'worker_lost' });
     say({ type: 'ready' });
     await vi.advanceTimersByTimeAsync(WORKER_BOOT_MS + 1);
     expect(worker.terminated, 'a worker that booted gets the longer wait').toBe(false);
     await vi.advanceTimersByTimeAsync(WORKER_SILENCE_MS);
     expect(worker.terminated).toBe(true);
+    await lost;
+    const crashed = fake();
+    const failed = expect(parseViaWorker(crashed.spawn, file, 'obj')).rejects.toMatchObject({ code: 'worker_lost' });
+    crashed.say({ type: 'ready' });
+    crashed.worker.onerror?.({ message: 'out of memory' } as ErrorEvent);
+    await failed;
+  });
+  it('is waited for as long as it says that it is alive', async () => {
+    vi.useFakeTimers();
+    const file = generateObj(200, 1);
+    const { worker, spawn, say } = fake();
+    const mesh = parseViaWorker(spawn, file, 'obj');
+    say({ type: 'ready' });
+    for (let i = 0; i < 5; i++) { await vi.advanceTimersByTimeAsync(WORKER_SILENCE_MS - 1); say({ type: 'alive' }); }
+    expect(worker.terminated).toBe(false);
+    streamModel(file.slice(0), 'obj', (m) => say(m));
     expect((await mesh).triangles).toBeGreaterThan(0);
+  });
+  it('says that it is alive while it parses, in every format, and not more often than needed', () => {
+    const ascii = Array.from({ length: 9000 }, (_, i) => `facet normal 0 0 1\nouter loop\nvertex ${i} 0 0\nvertex ${i} 1 0\nvertex ${i} 0 1\nendloop\nendfacet`).join('\n');
+    const vertices = '<vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/>';
+    const xml = `<model><resources><object id="1"><mesh><vertices>${vertices}</vertices><triangles>${'<triangle v1="0" v2="1" v3="2"/>'.repeat(9000)}</triangles></mesh></object></resources><build><item objectid="1"/></build></model>`;
+    const files: Array<[string, ArrayBuffer]> = [
+      ['stl', new TextEncoder().encode(`solid a\n${ascii}\nendsolid a\n`).buffer as ArrayBuffer],
+      ['obj', generateObj(9000, 1)],
+      ['3mf', generate3mf({ '3D/3dmodel.model': strToU8(xml) })],
+    ];
+    for (const [ext, file] of files) {
+      // a clock on which every look costs half the time between two signs of life
+      let now = 0;
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => (now += ALIVE_MS / 2));
+      const sent: string[] = [];
+      streamModel(file, ext, (m) => sent.push(m.type));
+      const looks = clock.mock.calls.length;
+      clock.mockRestore();
+      const alive = sent.filter((m) => m === 'alive').length;
+      expect(alive, ext).toBeGreaterThan(0);
+      expect(alive, ext).toBeLessThanOrEqual(looks / 2);
+      expect(sent.slice(0, alive).every((m) => m === 'alive'), `${ext}: before the mesh`).toBe(true);
+      expect(sent.at(-1), ext).toBe('done');
+    }
   });
   it('is replaced by a parse here when it fails or cannot be started', async () => {
     const file = generateObj(200, 1);

@@ -235,7 +235,8 @@
       "obj_empty": "This OBJ file holds no faces.",
       "threemf_empty": "This 3MF file holds no model.",
       "too_large": "This model is too large to preview.",
-      "unsupported": "There is no preview for this file format."
+      "unsupported": "There is no preview for this file format.",
+      "worker_lost": "Reading this model stopped halfway. It may need more memory than there is."
     },
     "retry": "Retry",
     "autosave": {

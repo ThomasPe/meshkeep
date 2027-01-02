@@ -1,5 +1,5 @@
 // Minimal STL parser (binary + ASCII). Used inside a Web Worker; no DOM access.
-import { MeshError, type ParsedMesh } from './types';
+import { ALIVE_EVERY, MeshError, type Alive, type ParsedMesh } from './types';
 
 const HEADER_BYTES = 84;
 const TRIANGLE_BYTES = 50;
@@ -23,8 +23,8 @@ const FACET_START = /facet\s+normal\s/i;
  * last complete triangle, if what it holds reads as triangles at all. A file without a
  * triangle is an error in either format; one that ends early says so (`missing`, `truncated`).
  */
-export function parseStl(buffer: ArrayBuffer): ParsedMesh {
-  const plan = planStl(buffer);
+export function parseStl(buffer: ArrayBuffer, alive?: Alive): ParsedMesh {
+  const plan = planStl(buffer, alive);
   if (plan.kind === 'text') return plan.mesh;
   const mesh = parseBinaryRange(buffer, 0, plan.triangles);
   return { ...mesh, ...(plan.missing > 0 ? { missing: plan.missing } : {}), ...(plan.truncated ? { truncated: true as const } : {}) };
@@ -44,8 +44,8 @@ export interface MeshChunk {
  * `missing` tells the callback how many triangles the file announces but does not hold,
  * `truncated` that it ends early by an amount nobody can tell.
  */
-export function parseStlProgressive(buffer: ArrayBuffer, onChunk: (c: MeshChunk, total: number, missing: number, truncated: boolean) => void, chunkTriangles = 100_000): number {
-  const plan = planStl(buffer);
+export function parseStlProgressive(buffer: ArrayBuffer, onChunk: (c: MeshChunk, total: number, missing: number, truncated: boolean) => void, chunkTriangles = 100_000, alive?: Alive): number {
+  const plan = planStl(buffer, alive);
   if (plan.kind === 'text') {
     const whole = plan.mesh;
     onChunk({ offset: 0, triangles: whole.triangles, positions: whole.positions, normals: whole.normals }, whole.triangles, 0, !!whole.truncated);
@@ -65,14 +65,14 @@ type BinaryPlan = { triangles: number; missing: number; truncated: boolean };
 type StlPlan = { kind: 'text'; mesh: ParsedMesh } | ({ kind: 'binary' } & BinaryPlan);
 
 /** Decides how a file is read, and refuses what holds no triangle, before any of them is read. */
-function planStl(buffer: ArrayBuffer): StlPlan {
+function planStl(buffer: ArrayBuffer, alive?: Alive): StlPlan {
   if (buffer.byteLength === 0) throw new MeshError('file_empty', 'The file is empty (0 bytes)');
   const exact = exactBinaryTriangleCount(buffer);
   if (exact === 0) throw new MeshError('stl_empty', 'Binary STL has no triangles');
   if (exact !== null) return { kind: 'binary', triangles: exact, missing: 0, truncated: false };
 
   const encoding = textEncoding(buffer);
-  if (encoding !== null) return { kind: 'text', mesh: parseText(buffer, encoding) };
+  if (encoding !== null) return { kind: 'text', mesh: parseText(buffer, encoding, alive) };
 
   return { kind: 'binary', ...damagedBinaryTriangles(buffer) };
 }
@@ -159,9 +159,9 @@ function holdsFacet(buffer: ArrayBuffer, encoding: string): boolean {
  * The facets of a text file. The "solid" line is not asked for: files without one are around,
  * and it only decides how a text without facets, or without its end, is taken.
  */
-function parseText(buffer: ArrayBuffer, encoding: string): ParsedMesh {
+function parseText(buffer: ArrayBuffer, encoding: string, alive?: Alive): ParsedMesh {
   const text = new TextDecoder(encoding).decode(buffer);
-  const { mesh, end } = parseAscii(text);
+  const { mesh, end } = parseAscii(text, alive);
   const solid = /^\s*solid\b/i.test(text);
   if (mesh.triangles === 0) {
     if (!solid) throw new MeshError('stl_not_stl', 'Not an STL file: the text holds no facets');
@@ -204,7 +204,7 @@ function parseBinaryRange(buffer: ArrayBuffer, start: number, n: number): Parsed
 }
 
 /** The complete facets of a text, and where the last of them ends. Keywords in any case: exporters that shout are around. */
-function parseAscii(text: string): { mesh: ParsedMesh; end: number } {
+function parseAscii(text: string, alive?: Alive): { mesh: ParsedMesh; end: number } {
   const pos: number[] = [];
   const nrm: number[] = [];
   const re = /facet\s+normal\s+(\S+)\s+(\S+)\s+(\S+)[\s\S]*?vertex\s+(\S+)\s+(\S+)\s+(\S+)\s+vertex\s+(\S+)\s+(\S+)\s+(\S+)\s+vertex\s+(\S+)\s+(\S+)\s+(\S+)/gi;
@@ -214,6 +214,7 @@ function parseAscii(text: string): { mesh: ParsedMesh; end: number } {
     const v = m.slice(1).map(Number);
     for (let i = 0; i < 3; i++) { pos.push(v[3 + i * 3]!, v[4 + i * 3]!, v[5 + i * 3]!); nrm.push(v[0]!, v[1]!, v[2]!); }
     end = re.lastIndex;
+    if (pos.length % (9 * ALIVE_EVERY) === 0) alive?.();
   }
   return { mesh: { positions: new Float32Array(pos), normals: new Float32Array(nrm), triangles: pos.length / 9 }, end };
 }

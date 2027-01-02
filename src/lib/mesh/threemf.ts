@@ -8,7 +8,8 @@
 // doubling, and the output is sized by counting first; plain `number[]` lists cost about
 // 1 GB for 2 million triangles and took the whole webview down with them.
 import { unzipSync } from 'fflate';
-import { computeFlatNormals, DEFAULT_COLOR, hexToRgb, MeshError, type ParsedMesh } from './types';
+import { Buf } from './buf';
+import { ALIVE_EVERY, computeFlatNormals, DEFAULT_COLOR, hexToRgb, MeshError, type Alive, type ParsedMesh } from './types';
 
 type Mat = number[]; // 12 numbers, 3MF column-major "m00 m01 m02 m10 m11 m12 m20 m21 m22 m30 m31 m32"
 const IDENTITY: Mat = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
@@ -20,22 +21,6 @@ const pack = (c: Rgb | null | undefined): number => (c ? (Math.round(c[0] * 255)
 
 /** One model part may not inflate beyond this: the XML is scanned as one string, and the engine caps strings near 512 MB. */
 export const MAX_MODEL_PART_BYTES = 480 * 1024 * 1024;
-
-type Numbers = Float32Array | Uint32Array | Int32Array | Int16Array;
-/** Append-only typed array that doubles when full. */
-class Buf<T extends Numbers> {
-  n = 0;
-  constructor(private a: T) {}
-  push(x: number) {
-    if (this.n === this.a.length) {
-      const b = new (this.a.constructor as new (n: number) => T)(this.a.length * 2);
-      b.set(this.a);
-      this.a = b;
-    }
-    this.a[this.n++] = x;
-  }
-  view(): T { return this.a.subarray(0, this.n) as T; }
-}
 
 interface MeshDef {
   v: Float32Array;
@@ -129,7 +114,7 @@ export function paintState(code: string): number {
 }
 
 /** Parses one .model XML into object definitions, material palettes and the build list. */
-export function parseModelXml(xml: string): { objects: Map<string, ObjectDef>; build: Array<{ id: string; transform: Mat }>; materials: Map<string, Array<Rgb | null>> } {
+export function parseModelXml(xml: string, alive?: Alive): { objects: Map<string, ObjectDef>; build: Array<{ id: string; transform: Mat }>; materials: Map<string, Array<Rgb | null>> } {
   const materials = new Map<string, Array<Rgb | null>>();
   const matRe = /<(?:[\w-]+:)?(basematerials|colorgroup)\b([^>]*)>([\s\S]*?)<\/(?:[\w-]+:)?(?:basematerials|colorgroup)>/g;
   let mm: RegExpExecArray | null;
@@ -166,6 +151,7 @@ export function parseModelXml(xml: string): { objects: Map<string, ObjectDef>; b
       while ((vm = vRe.exec(body))) {
         const t = '<vertex' + vm[1];
         v.push(+(attr(t, 'x') ?? 0)); v.push(+(attr(t, 'y') ?? 0)); v.push(+(attr(t, 'z') ?? 0));
+        if (v.n % (3 * ALIVE_EVERY) === 0) alive?.();
       }
       const t = new Buf(new Uint32Array(3 * 1024));
       const colors = new Buf(new Int32Array(1024));
@@ -181,6 +167,7 @@ export function parseModelXml(xml: string): { objects: Map<string, ObjectDef>; b
         const code = tag.includes('paint_color') || tag.includes('mmu_segmentation') ? (attr(tag, 'paint_color') ?? attr(tag, 'slic3rpe:mmu_segmentation')) : undefined;
         const st = code ? paintState(code) : 0;
         paint.push(st); if (st) anyPaint = true;
+        if (paint.n % ALIVE_EVERY === 0) alive?.();
       }
       if (t.n) def.mesh = { v: v.view(), t: t.view(), colors: anyColor ? colors.view() : undefined, paint: anyPaint ? paint.view() : undefined };
     }
@@ -271,7 +258,7 @@ function slicerPalette(files: Record<string, Uint8Array>): { filaments: Array<Rg
   return { filaments, objectExtruder, partExtruder, volumes };
 }
 
-export function parse3mf(buffer: ArrayBuffer, maxPartBytes = MAX_MODEL_PART_BYTES): ParsedMesh {
+export function parse3mf(buffer: ArrayBuffer, maxPartBytes = MAX_MODEL_PART_BYTES, alive?: Alive): ParsedMesh {
   const zip = new Uint8Array(buffer);
   // Model parts are only listed here and inflated one at a time when the build reaches them:
   // a slicer project can hold many large parts, and inflating all of them at once (the ones
@@ -299,7 +286,10 @@ export function parse3mf(buffer: ArrayBuffer, maxPartBytes = MAX_MODEL_PART_BYTE
     const name = models.has(path) ? path : decodeURIComponent(path);
     let p = parts.get(name);
     if (!p) {
-      p = models.has(name) ? parseModelXml(readText(name)) : empty();
+      alive?.();
+      const xml = models.has(name) ? readText(name) : null;
+      alive?.(); // inflating a large part is one long step of its own
+      p = xml !== null ? parseModelXml(xml, alive) : empty();
       parts.set(name, p);
     }
     return p;
@@ -358,6 +348,7 @@ export function parse3mf(buffer: ArrayBuffer, maxPartBytes = MAX_MODEL_PART_BYTE
           if (cols) { cols[k] = r; cols[k + 1] = g; cols[k + 2] = b; }
           k += 3;
         }
+        if (tri % ALIVE_EVERY === 0) alive?.();
       }
     }
     for (const comp of def.components) emit(comp.id, mul(m, comp.transform), depth + 1, comp.path ? part(comp.path).objects : scope, base, rootId);

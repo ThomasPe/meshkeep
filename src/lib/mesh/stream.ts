@@ -9,21 +9,30 @@ import { MeshError, type MeshErrorCode, type ParsedMesh } from '@/lib/mesh/types
 
 /**
  * `ready` once when the worker script runs, then per file
- * `begin` -> `chunk`* -> `done`, or `error`. `missing` counts the triangles a file cut short
+ * `begin` -> `chunk`* -> `done`, or `error`, with an `alive` now and then in between while a
+ * parser is at work and has nothing to hand over yet. `missing` counts the triangles a file cut short
  * announces but does not hold, `truncated` says it ends early by an amount nobody can tell;
  * `code` names an error the window has words for.
  */
 export type MeshWorkerMessage =
   | { type: 'ready' }
+  | { type: 'alive' }
   | { type: 'begin'; triangles: number }
   | { type: 'chunk'; offset: number; triangles: number; positions: Float32Array; normals: Float32Array; colors?: Float32Array }
   | { type: 'done'; triangles: number; parseMs: number; missing?: number; truncated?: true }
   | { type: 'error'; error: string; code?: MeshErrorCode };
 
 /** Parses one file and reports it through `post`. Binary STL comes in slices, so a viewer can
- * draw while the rest is read (VIEW-1); other formats arrive as one slice. Never throws. */
+ * draw while the rest is read (VIEW-1); other formats arrive as one slice, after a parse that
+ * can take longer than anybody waits for a silent worker: `alive` says it is still going.
+ * Never throws. */
 export function streamModel(buffer: ArrayBuffer, ext: string, post: (m: MeshWorkerMessage, transfer: Transferable[]) => void): void {
   const t0 = performance.now();
+  let said = t0;
+  const alive = () => {
+    const now = performance.now();
+    if (now - said >= ALIVE_MS) { said = now; post({ type: 'alive' }, []); }
+  };
   try {
     let triangles = 0;
     let missing = 0;
@@ -35,9 +44,9 @@ export function streamModel(buffer: ArrayBuffer, ext: string, post: (m: MeshWork
         truncated = early;
         if (!begun) { post({ type: 'begin', triangles: total }, []); begun = true; }
         post({ type: 'chunk', offset: c.offset, triangles: c.triangles, positions: c.positions, normals: c.normals }, [c.positions.buffer, c.normals.buffer]);
-      });
+      }, undefined, alive);
     } else {
-      const m = parseModel(buffer, ext);
+      const m = parseModel(buffer, ext, alive);
       triangles = m.triangles;
       missing = m.missing ?? 0;
       truncated = !!m.truncated;
@@ -53,11 +62,17 @@ export function streamModel(buffer: ArrayBuffer, ext: string, post: (m: MeshWork
 /** How long the worker script may take to say `ready`, and how long it may stay silent after. */
 export const WORKER_BOOT_MS = 4_000;
 export const WORKER_SILENCE_MS = 30_000;
+/** How often a worker that is parsing says so. */
+export const ALIVE_MS = 1_000;
+
+/** A worker that ran and then died over a file. Parsing that file on the UI thread instead
+ * would freeze the window for as long as it takes, or take it down the same way (rule 6). */
+export const workerLost = (why: string) => new MeshError('worker_lost', `the mesh worker stopped while it read the file: ${why}`);
 
 /**
- * The whole mesh of one file, parsed in a mesh worker (`spawn` makes it). A worker that never
- * boots, fails or stops answering is given up on and the file is parsed here instead, as the
- * viewer does: the promise always settles. Thumbnails are rendered one at a time, so one
+ * The whole mesh of one file, parsed in a mesh worker (`spawn` makes it). Where no worker
+ * starts, the file is parsed here instead; one that started and then fails or stops answering
+ * is an error, as in the viewer: the promise always settles. Thumbnails are rendered one at a time, so one
  * that waited forever held up every picture after it until the app was restarted.
  *
  * The buffer is copied to the worker, not handed over: the fallback may still need it.
@@ -75,7 +90,8 @@ export function parseViaWorker(spawn: () => Worker, buffer: ArrayBuffer, ext: st
       end();
       try { res(parseModel(buffer, ext)); } catch (err) { rej(err instanceof Error ? err : new Error(String(err))); }
     };
-    const arm = () => { clearTimeout(watchdog); watchdog = setTimeout(here, booted ? WORKER_SILENCE_MS : WORKER_BOOT_MS); };
+    const gone = (why: string) => { if (settled) return; if (booted) fail(workerLost(why)); else here(); };
+    const arm = () => { clearTimeout(watchdog); watchdog = setTimeout(() => gone('no answer'), booted ? WORKER_SILENCE_MS : WORKER_BOOT_MS); };
     const collect = collectMesh();
     try { worker = spawn(); } catch { here(); return; }
     worker.onmessage = (e: MessageEvent<MeshWorkerMessage>) => {
@@ -86,7 +102,7 @@ export function parseViaWorker(spawn: () => Worker, buffer: ArrayBuffer, ext: st
         if (mesh) { end(); res(mesh); } else arm();
       } catch (err) { fail(err); }
     };
-    worker.onerror = () => here();
+    worker.onerror = (e) => gone(e.message || 'worker error');
     worker.postMessage({ buffer, ext });
     arm();
   });
@@ -104,6 +120,7 @@ export function collectMesh(): (m: MeshWorkerMessage) => ParsedMesh | null {
   return (m) => {
     switch (m.type) {
       case 'ready':
+      case 'alive':
         return null;
       case 'begin':
         total = m.triangles;

@@ -12,6 +12,14 @@ export interface ParsedMesh {
   truncated?: true;
 }
 
+/**
+ * Called by a parser while it works, every `ALIVE_EVERY` vertices or triangles. A parse is one
+ * long synchronous call: without this, whoever waits for a worker cannot tell a large file
+ * from a worker that died.
+ */
+export type Alive = () => void;
+export const ALIVE_EVERY = 4096;
+
 /** Why a file is no model, as a code: the window words it in the user's language (rule 5). */
 export type MeshErrorCode =
   | 'file_empty'
@@ -19,7 +27,9 @@ export type MeshErrorCode =
   | 'obj_empty'
   | 'threemf_empty'
   | 'too_large'
-  | 'unsupported';
+  | 'unsupported'
+  /** Not the file's fault for certain: the worker that parsed it stopped answering. */
+  | 'worker_lost';
 
 /** A file that cannot be read as a model. `message` is English and goes to the log. */
 export class MeshError extends Error {

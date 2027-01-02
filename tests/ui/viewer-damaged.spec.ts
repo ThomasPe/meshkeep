@@ -86,3 +86,22 @@ test('a failure without a code is framed in the language of the window', async (
   await page.getByTestId('project-card').filter({ hasText: 'Robotic Arm v4' }).dblclick();
   await expect(page.getByTestId('viewer-status')).toContainText('Etwas ist schiefgelaufen', { timeout: 30_000 });
 });
+
+// A worker that starts and then dies over a file (out of memory) is not replaced by a parse on
+// the UI thread, which would freeze the window over the same file: the user is told, and can retry.
+test('a worker that stops halfway is an error with a retry', async ({ page }) => {
+  const script = '**/assets/mesh-worker-*.js';
+  await page.clock.install();
+  await page.route(script, (route) => route.fulfill({ status: 200, contentType: 'text/javascript', body: "postMessage({ type: 'ready' });" }));
+  const started = page.waitForEvent('worker', (w) => w.url().includes('mesh-worker'));
+  const whole = Buffer.from(cutStl(6, 6).subarray(0, 84 + 6 * 50));
+  await openWith(page, whole, 'de');
+  await started;
+  await expect(page.getByTestId('viewer-status')).toContainText('wird gelesen', { timeout: 30_000 });
+  await page.clock.fastForward(31_000);
+  await expect(page.getByTestId('viewer-status')).toContainText('mittendrin abgebrochen');
+  await expect(page.getByTestId('viewer-triangles')).toHaveCount(0);
+  await page.unroute(script);
+  await page.getByTestId('viewer-retry').click();
+  await expect(page.getByTestId('viewer-triangles')).toHaveText('6 Dreiecke', { timeout: 30_000 });
+});
