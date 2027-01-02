@@ -268,26 +268,6 @@ mod i128_as_string {
     }
 }
 
-#[cfg(test)]
-mod stamp_tests {
-    use super::SidecarStamp;
-
-    #[test]
-    fn stamp_survives_json_exactly() {
-        // a Windows mtime in nanoseconds has more bits than a JavaScript number keeps
-        let stamp = SidecarStamp {
-            mtime_unix_nanos: 1_760_950_123_456_789_123,
-            size: 321,
-        };
-        let json = serde_json::to_string(&stamp).unwrap();
-        assert!(json.contains("\"1760950123456789123\""), "{json}");
-        let back: SidecarStamp = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, stamp);
-        let old: SidecarStamp = serde_json::from_str("{\"mtime_unix_nanos\":12345,\"size\":1}").unwrap();
-        assert_eq!(old.mtime_unix_nanos, 12345);
-    }
-}
-
 /// A project as the UI sees it: derived data plus whatever the sidecar says.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
@@ -549,4 +529,24 @@ pub struct ScanReport {
     pub ignored: u32,
     pub warnings: Vec<String>,
     pub millis: u128,
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::SidecarStamp;
+
+    #[test]
+    fn stamp_survives_json_exactly() {
+        // a Windows mtime in nanoseconds has more bits than a JavaScript number keeps
+        let stamp = SidecarStamp {
+            mtime_unix_nanos: 1_760_950_123_456_789_123,
+            size: 321,
+        };
+        let json = serde_json::to_string(&stamp).unwrap();
+        assert!(json.contains("\"1760950123456789123\""), "{json}");
+        let back: SidecarStamp = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, stamp);
+        let old: SidecarStamp = serde_json::from_str("{\"mtime_unix_nanos\":12345,\"size\":1}").unwrap();
+        assert_eq!(old.mtime_unix_nanos, 12345);
+    }
 }
