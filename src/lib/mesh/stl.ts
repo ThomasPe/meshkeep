@@ -14,7 +14,10 @@ const PLAUSIBILITY_SAMPLES = 1024;
 /** A header that announces more than this is not believed: the count was never written, or is noise. */
 const MAX_BELIEVED_BYTES = 4 * 1024 ** 3;
 
-const FACET_START = /facet\s+normal\s/i;
+/** A facet as it is written, not the two words alone: the header of a binary file may say "facet normal" as well. */
+const FACET = /\bfacet\s+normal(?:\s+\S+){3}\s+outer\s+loop\b/i;
+/** A text that is an STL by its first words, however early it ends. */
+const STL_START = /^\s*(?:solid|facet\s+normal)\b/i;
 
 /**
  * Picks the format without trusting the header text. A file whose size matches the header's
@@ -118,17 +121,20 @@ function damagedBinaryTriangles(buffer: ArrayBuffer): BinaryPlan {
 function looksLikeTriangles(buffer: ArrayBuffer, n: number): boolean {
   const view = new DataView(buffer);
   const stride = Math.max(1, Math.floor(n / PLAUSIBILITY_SAMPLES));
-  const v = new Float32Array(9);
+  const coordinate = (i: number, f: number) => view.getFloat32(HEADER_BYTES + i * TRIANGLE_BYTES + 12 + f * 4, true);
+  const hasExtent = (i: number) => {
+    for (let f = 3; f < 9; f++) if (coordinate(i, f) !== coordinate(i, f % 3)) return true;
+    return false;
+  };
   let extent = false;
   for (let i = 0; i < n; i += stride) {
-    const record = HEADER_BYTES + i * TRIANGLE_BYTES;
-    for (let f = 0; f < 9; f++) {
-      v[f] = view.getFloat32(record + 12 + f * 4, true);
-      // written so that NaN fails as well
-      if (!(Math.abs(v[f]!) <= MAX_COORDINATE)) return false;
-    }
-    if (!extent) for (let f = 3; f < 9; f++) if (v[f] !== v[f % 3]) { extent = true; break; }
+    // written so that NaN fails as well
+    for (let f = 0; f < 9; f++) if (!(Math.abs(coordinate(i, f)) <= MAX_COORDINATE)) return false;
+    extent ||= hasExtent(i);
   }
+  // the sample can hit nothing but collapsed triangles of a good file: all of them are looked
+  // at before it is refused
+  for (let i = 0; !extent && i < n; i++) extent = hasExtent(i);
   return extent;
 }
 
@@ -152,7 +158,7 @@ function textEncoding(buffer: ArrayBuffer): string | null {
 
 function holdsFacet(buffer: ArrayBuffer, encoding: string): boolean {
   const start = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, TEXT_SEARCH_BYTES));
-  return FACET_START.test(new TextDecoder(encoding).decode(start));
+  return FACET.test(new TextDecoder(encoding).decode(start));
 }
 
 /**
@@ -164,7 +170,7 @@ function parseText(buffer: ArrayBuffer, encoding: string, alive?: Alive): Parsed
   const { mesh, end } = parseAscii(text, alive);
   const solid = /^\s*solid\b/i.test(text);
   if (mesh.triangles === 0) {
-    if (!solid) throw new MeshError('stl_not_stl', 'Not an STL file: the text holds no facets');
+    if (!STL_START.test(text)) throw new MeshError('stl_not_stl', 'Not an STL file: the text holds no facets');
     if (/\bendsolid\b/i.test(text)) throw new MeshError('stl_empty', 'ASCII STL has no facets');
     throw new MeshError('stl_cut_short', 'ASCII STL ends before its first facet is complete');
   }
@@ -175,12 +181,16 @@ function parseText(buffer: ArrayBuffer, encoding: string, alive?: Alive): Parsed
  * Whether the text behind the last complete facet shows that the file was cut: the facet is
  * not closed, or a file that opened with "solid" never says "endsolid". A file without a
  * "solid" line owes no "endsolid"; there only a facet that was begun and not finished tells.
+ * With several solids in a file, what follows the last "endsolid" counts: the end of one does
+ * not finish the next.
  */
 function endsEarly(rest: string, solid: boolean): boolean {
   const closed = /^\s*endloop\s+endfacet\b/i.exec(rest);
   if (!closed) return true;
   const tail = rest.slice(closed[0].length);
-  if (/\bendsolid\b/i.test(tail)) return false;
+  const ends = [...tail.matchAll(/\bendsolid\b[^\r\n]*/gi)];
+  const last = ends.at(-1);
+  if (last) return /^\s*(?:solid|facet|outer|vertex)\b/im.test(tail.slice(last.index + last[0].length));
   return solid || /\b(facet|outer|vertex)\b/i.test(tail);
 }
 
@@ -203,17 +213,23 @@ function parseBinaryRange(buffer: ArrayBuffer, start: number, n: number): Parsed
   return { positions, normals, triangles: n };
 }
 
-/** The complete facets of a text, and where the last of them ends. Keywords in any case: exporters that shout are around. */
+/**
+ * The complete facets of a text, and where the last of them ends. Keywords in any case:
+ * exporters that shout are around. A last number with nothing behind it may be half a number,
+ * so its facet is not complete. A facet whose corners are no numbers cannot be drawn and would
+ * take the frame of the whole model with it; it is left out.
+ */
 function parseAscii(text: string, alive?: Alive): { mesh: ParsedMesh; end: number } {
   const pos: number[] = [];
   const nrm: number[] = [];
-  const re = /facet\s+normal\s+(\S+)\s+(\S+)\s+(\S+)[\s\S]*?vertex\s+(\S+)\s+(\S+)\s+(\S+)\s+vertex\s+(\S+)\s+(\S+)\s+(\S+)\s+vertex\s+(\S+)\s+(\S+)\s+(\S+)/gi;
+  const re = /facet\s+normal\s+(\S+)\s+(\S+)\s+(\S+)[\s\S]*?vertex\s+(\S+)\s+(\S+)\s+(\S+)\s+vertex\s+(\S+)\s+(\S+)\s+(\S+)\s+vertex\s+(\S+)\s+(\S+)\s+(\S+)(?=\s)/gi;
   let m: RegExpExecArray | null;
   let end = 0;
   while ((m = re.exec(text))) {
     const v = m.slice(1).map(Number);
-    for (let i = 0; i < 3; i++) { pos.push(v[3 + i * 3]!, v[4 + i * 3]!, v[5 + i * 3]!); nrm.push(v[0]!, v[1]!, v[2]!); }
     end = re.lastIndex;
+    if (!v.slice(3).every(Number.isFinite)) continue;
+    for (let i = 0; i < 3; i++) { pos.push(v[3 + i * 3]!, v[4 + i * 3]!, v[5 + i * 3]!); nrm.push(v[0]!, v[1]!, v[2]!); }
     if (pos.length % (9 * ALIVE_EVERY) === 0) alive?.();
   }
   return { mesh: { positions: new Float32Array(pos), normals: new Float32Array(nrm), triangles: pos.length / 9 }, end };

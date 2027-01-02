@@ -7,7 +7,7 @@
 // triangles. Everything per vertex or per triangle lives in typed arrays that grow by
 // doubling, and the output is sized by counting first; plain `number[]` lists cost about
 // 1 GB for 2 million triangles and took the whole webview down with them.
-import { unzipSync } from 'fflate';
+import { unzipSync, type UnzipFileInfo } from 'fflate';
 import { Buf } from './buf';
 import { ALIVE_EVERY, computeFlatNormals, DEFAULT_COLOR, hexToRgb, MeshError, type Alive, type ParsedMesh } from './types';
 
@@ -258,17 +258,31 @@ function slicerPalette(files: Record<string, Uint8Array>): { filaments: Array<Rg
   return { filaments, objectExtruder, partExtruder, volumes };
 }
 
+/** `unzipSync`, with what it throws in the terms of this module: the package is damaged, or there is no room to unpack it. */
+function unzip(zip: Uint8Array, filter: (f: UnzipFileInfo) => boolean): Record<string, Uint8Array> {
+  try {
+    return unzipSync(zip, { filter });
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err);
+    if (err instanceof RangeError) throw new MeshError('too_large', `no room to unpack the 3MF: ${why}`);
+    throw new MeshError('threemf_damaged', `3MF cannot be unpacked: ${why}`);
+  }
+}
+
+/** A part's name as the package lists it. An escape that is none (`50%.model`) is part of the name. */
+function unescapePath(path: string): string {
+  try { return decodeURIComponent(path); } catch { return path; }
+}
+
 export function parse3mf(buffer: ArrayBuffer, maxPartBytes = MAX_MODEL_PART_BYTES, alive?: Alive): ParsedMesh {
   const zip = new Uint8Array(buffer);
   // Model parts are only listed here and inflated one at a time when the build reaches them:
   // a slicer project can hold many large parts, and inflating all of them at once (the ones
   // nothing refers to included) is what exhausts memory (#66).
   const models = new Map<string, number>(); // name -> inflated size
-  const files = unzipSync(zip, {
-    filter: (f) => {
-      if (/\.model$/i.test(f.name)) { models.set(f.name, f.originalSize); return false; }
-      return /\.rels$/i.test(f.name) || /^Metadata\/(project_settings|model_settings|Slic3r_PE|Slic3r_PE_model)\.config$/.test(f.name);
-    },
+  const files = unzip(zip, (f) => {
+    if (/\.model$/i.test(f.name)) { models.set(f.name, f.originalSize); return false; }
+    return /\.rels$/i.test(f.name) || /^Metadata\/(project_settings|model_settings|Slic3r_PE|Slic3r_PE_model)\.config$/.test(f.name);
   });
   const modelPath = findModelPath(files, models);
   const palette = slicerPalette(files);
@@ -277,13 +291,13 @@ export function parse3mf(buffer: ArrayBuffer, maxPartBytes = MAX_MODEL_PART_BYTE
   const readText = (name: string): string => {
     const size = models.get(name)!;
     if (size > maxPartBytes) throw new MeshError('too_large', `3MF model part is too large to preview (${Math.round(size / (1024 * 1024))} MB of XML)`);
-    return new TextDecoder().decode(unzipSync(zip, { filter: (f) => f.name === name })[name]);
+    return new TextDecoder().decode(unzip(zip, (f) => f.name === name)[name]);
   };
   // Parsed parts by their name in the package, so a part referenced under two spellings
   // (`my part.model`, `my%20part.model`) is the same part and is parsed once.
   const parts = new Map<string, ReturnType<typeof parseModelXml>>();
   const part = (path: string) => {
-    const name = models.has(path) ? path : decodeURIComponent(path);
+    const name = models.has(path) ? path : unescapePath(path);
     let p = parts.get(name);
     if (!p) {
       alive?.();

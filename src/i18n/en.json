@@ -234,6 +234,7 @@
       "stl_not_stl": "This file is named like an STL model but is not one.",
       "obj_empty": "This OBJ file holds no faces.",
       "threemf_empty": "This 3MF file holds no model.",
+      "threemf_damaged": "This 3MF file is damaged and cannot be unpacked.",
       "too_large": "This model is too large to preview.",
       "unsupported": "There is no preview for this file format.",
       "worker_lost": "Reading this model stopped halfway. It may need more memory than there is."

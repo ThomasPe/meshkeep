@@ -234,6 +234,7 @@
       "stl_not_stl": "Diese Datei heißt wie ein STL-Modell, ist aber keines.",
       "obj_empty": "Diese OBJ-Datei enthält keine Flächen.",
       "threemf_empty": "Diese 3MF-Datei enthält kein Modell.",
+      "threemf_damaged": "Diese 3MF-Datei ist beschädigt und lässt sich nicht entpacken.",
       "too_large": "Dieses Modell ist für die Vorschau zu groß.",
       "unsupported": "Für dieses Dateiformat gibt es keine Vorschau.",
       "worker_lost": "Das Lesen dieses Modells ist mittendrin abgebrochen. Vielleicht braucht es mehr Arbeitsspeicher, als da ist."

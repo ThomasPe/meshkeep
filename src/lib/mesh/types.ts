@@ -25,7 +25,7 @@ export type MeshErrorCode =
   | 'file_empty'
   | 'stl_empty' | 'stl_cut_short' | 'stl_not_stl'
   | 'obj_empty'
-  | 'threemf_empty'
+  | 'threemf_empty' | 'threemf_damaged'
   | 'too_large'
   | 'unsupported'
   /** Not the file's fault for certain: the worker that parsed it stopped answering. */

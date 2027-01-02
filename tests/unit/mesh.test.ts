@@ -277,7 +277,9 @@ describe('STL format detection (#142)', () => {
     expect(early(whole)).toEqual({ triangles: 3, truncated: false });
     // cut inside the third facet, inside the last number of it, behind it, and inside "endsolid"
     expect(early(whole.slice(0, whole.indexOf('vertex', 2 * facet.length + 20)))).toEqual({ triangles: 2, truncated: true });
-    expect(early(whole.slice(0, whole.lastIndexOf('endloop') - 1))).toEqual({ triangles: 3, truncated: true });
+    // a last number with nothing behind it may be half a number: that facet does not count
+    expect(early(whole.slice(0, whole.lastIndexOf('endloop') - 1))).toEqual({ triangles: 2, truncated: true });
+    expect(early(whole.slice(0, whole.lastIndexOf('endloop')))).toEqual({ triangles: 3, truncated: true });
     expect(early(whole.slice(0, whole.lastIndexOf('endfacet') + 3))).toEqual({ triangles: 3, truncated: true });
     expect(early(whole.slice(0, whole.lastIndexOf('endsolid')))).toEqual({ triangles: 3, truncated: true });
     expect(early(whole.slice(0, whole.lastIndexOf('endsolid') + 5))).toEqual({ triangles: 3, truncated: true });
@@ -286,6 +288,47 @@ describe('STL format detection (#142)', () => {
     expect(early(`${facet}${facet}facet normal 0 0 1\nouter loop\nvertex 0 0 0\n`)).toEqual({ triangles: 2, truncated: true });
     // several solids in one file
     expect(early(`solid a\n${facet}endsolid a\nsolid b\n${facet}endsolid b\n`)).toEqual({ triangles: 2, truncated: false });
+    expect(early(`solid a\n${facet}endsolid a\nsolid b\nendsolid b\n`)).toEqual({ triangles: 1, truncated: false });
+    // the end of the first does not finish the second, wherever that one was cut
+    for (const second of ['solid b\n', 'solid b\nfacet normal 0 0 1\nouter loop\nvertex 0 0', 'facet normal 0 0']) {
+      expect(early(`solid a\n${facet}endsolid a\n${second}`), second).toEqual({ triangles: 1, truncated: true });
+    }
+  });
+
+  it('leaves out a facet whose corners are no numbers', () => {
+    const text = (value: string) => new TextEncoder().encode(value).buffer as ArrayBuffer;
+    const mesh = parseModel(text(`solid part\n${facet}${facet.replace('vertex 1 0 0', 'vertex nan nan nan')}${facet}endsolid part\n`), 'stl');
+    expect(mesh.triangles).toBe(2);
+    expect(mesh.truncated).toBeUndefined();
+    expect(mesh.positions.every(Number.isFinite)).toBe(true);
+    // a normal that is none is common, and no reason to drop the triangle
+    expect(parseModel(text(`solid part\n${facet.replace('0 0 1', 'nan nan nan')}endsolid part\n`), 'stl').triangles).toBe(1);
+  });
+
+  it('refuses a text that begins with a facet as cut short, not as no STL', () => {
+    const text = (value: string) => new TextEncoder().encode(value).buffer as ArrayBuffer;
+    for (const stump of ['facet normal 0 0 1\nouter loop\nvertex 0 0', 'facet normal']) {
+      expect(() => parseModel(text(stump), 'stl'), stump).toThrow(expect.objectContaining({ code: 'stl_cut_short' }));
+    }
+  });
+
+  it('reads a damaged binary file whose header talks about facets', () => {
+    const exact = generateStl(100, 3);
+    const padded = new Uint8Array(exact.byteLength + 1);
+    padded.set(new Uint8Array(exact));
+    padded.fill(0, 0, 80);
+    padded.set(new TextEncoder().encode('solid facet normal preview'));
+    expect(parseModel(padded.buffer as ArrayBuffer, 'stl').triangles).toBe(parseModel(exact, 'stl').triangles);
+  });
+
+  it('looks at every triangle before it refuses a file whose sample has no extent', () => {
+    // 2048 records are sampled by every second one; those are collapsed to a point here
+    const n = 2048;
+    const file = new ArrayBuffer(84 + n * 50 + 3);
+    const view = new DataView(file);
+    view.setUint32(80, n, true);
+    for (let i = 1; i < n; i += 2) view.setFloat32(84 + i * 50 + 12 + 3 * 4, 1, true);
+    expect(parseModel(file, 'stl').triangles).toBe(n);
   });
 
   it('does not count what is missing by a header nobody can believe', async () => {
@@ -355,6 +398,17 @@ describe('3MF production extension (Bambu Studio / OrcaSlicer)', () => {
     const m = parse3mf(buf);
     expect(m.triangles).toBe(1);
     expect(Array.from(m.positions.slice(0, 3))).toEqual([5, 0, 100]);
+  });
+});
+
+describe('3MF part names', () => {
+  it('takes an escape that is none as part of the name', () => {
+    const part = '<model><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources></model>';
+    const root = (path: string) => `<model><resources><object id="2"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh><components><component p:path="${path}" objectid="1"/></components></object></resources><build><item objectid="2"/></build></model>`;
+    const parse = (path: string) => parse3mf(generate3mf({ '3D/3dmodel.model': strToU8(root(path)), '3D/Objects/50%.model': strToU8(part) })).triangles;
+    expect(parse('/3D/Objects/50%.model')).toBe(2);
+    // a part that is not there leaves the rest of the model
+    expect(parse('/3D/Objects/60%.model')).toBe(1);
   });
 });
 
@@ -554,6 +608,10 @@ describe('mesh worker protocol', () => {
     expect(code(generate3mf({ '3D/3dmodel.model': strToU8('<model></model>') }), '3mf')).toBe('threemf_empty');
     expect(code(new ArrayBuffer(8), 'step')).toBe('unsupported');
     for (const ext of ['stl', 'obj', '3mf']) expect(code(new ArrayBuffer(0), ext)).toBe('file_empty');
+    // a download that broke off has lost the directory at the end of the zip
+    const whole = generate3mf();
+    expect(code(whole.slice(0, whole.byteLength - 40), '3mf')).toBe('threemf_damaged');
+    expect(code(new TextEncoder().encode('no zip at all'.repeat(10)).buffer as ArrayBuffer, '3mf')).toBe('threemf_damaged');
     let large: unknown;
     try { parse3mf(generate3mf(), 64); } catch (e) { large = e; }
     expect(large).toBeInstanceOf(MeshError);
