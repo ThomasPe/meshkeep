@@ -98,7 +98,12 @@ test('a worker that stops halfway is an error with a retry', async ({ page }) =>
   await openWith(page, whole, 'de');
   await started;
   await expect(page.getByTestId('viewer-status')).toContainText('wird gelesen', { timeout: 30_000 });
+  // one jump over the whole wait is what a computer sees that wakes from sleep: no reason to give up
   await page.clock.fastForward(31_000);
+  await page.clock.runFor(10_000);
+  await expect(page.getByTestId('viewer-status')).toContainText('wird gelesen');
+  // the same time with the computer awake is
+  await page.clock.runFor(31_000);
   await expect(page.getByTestId('viewer-status')).toContainText('mittendrin abgebrochen');
   await expect(page.getByTestId('viewer-triangles')).toHaveCount(0);
   await page.unroute(script);
